@@ -13,7 +13,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml_edit = "0.25"
 thiserror = "2.0"
-googletest = "0.14"
+googletest = "0.15"
 tempfile = "3"
 code-review-configure-lints = { path = "crates/configure-lints", version = "0.2.0" }
 code-review-check = { path = "crates/check", version = "0.2.0" }

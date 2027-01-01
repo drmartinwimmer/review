@@ -1,174 +1,37 @@
-# Module Specification: Check Aggregator (`code-review-check`)
+# Check Aggregator Specification (`code-review-check`)
 
-## 1. Purpose and Overview
+## 1. Purpose
 
-The `code-review check` command is the central quality and conformance aggregator of the `code-review` toolkit. It coordinates the execution of static analysis tools, linters, formatters, and security scanners across a Cargo project or workspace, synthesizing their output into a unified diagnostic model (`purist::DiagnosticReport`).
+`code-review-check` is the unified quality aggregator of the `code-review` toolkit. It coordinates formatting, compiler/Clippy lints, `purist` AST analysis, dependency security auditing, Markdown/TOML/JSON checks, and `api-manifest` drift verification across a Cargo crate or workspace, returning structured `miette` diagnostics.
 
-The aggregator executes:
+## 2. Covered Checks
 
-1. **Formatting Check (`cargo fmt --check`)**: Verifies that all Rust source code conforms to the standard rustfmt configuration.
-2. **Clippy & Compiler Lints (`cargo clippy --message-format=json`)**: Runs compiler and Clippy static analysis with warnings/errors streamed as structured JSON.
-3. **Purist AST Rules (`code-review purist`)**: Runs custom AST-based architecture, style, and hygiene rules.
-4. **Security Vulnerability Audit (`cargo audit --json`)**: Scans dependencies in `Cargo.lock` against the RustSec Advisory Database.
-5. **Markdown Format & Lint Check (`prettier --check` / `mdformat --check`)**: If available in the environment, verifies formatting and syntax of `*.md` files.
-6. **TOML Format & Lint Check (`taplo fmt --check` / in-process `toml_edit`)**: If available in the environment, verifies formatting and syntax of `*.toml` files.
-7. **JSON Format & Lint Check (`prettier --check` / in-process `serde_json`)**: If available in the environment, verifies formatting and syntax of `*.json` files.
-8. **Jujutsu Changed-File Filtering (`--changed-only`)**: When enabled, queries `jj --no-pager diff --summary` to scope reported diagnostics exclusively to files modified or added in the active working revision.
+1. **Rust Formatting**: Verifies rustfmt compliance (`cargo fmt`).
+2. **Compiler, Clippy & Cargo Lints**: Runs `cargo clippy` across all targets and features, capturing both compiler/Clippy diagnostics and Cargo manifest lints.
+3. **Purist AST Rules**: Runs `purist` static analysis rules in-process.
+4. **Dependency Security Audit**: Scans `Cargo.lock` via `cargo audit` (with automatic offline retry when fetching fails).
+5. **Markdown, TOML & JSON**: Runs external formatters (`prettier`, `mdformat`, `taplo`) when available, falling back to in-process syntax validation for TOML/JSON or skipping cleanly for Markdown.
+6. **Public API Drift**: Verifies checked-in `API.md` / `API.json` manifests via `api-manifest` in-process.
+7. **VCS Changed-File Filtering**: Optionally scopes reported diagnostics to files modified, added, copied, or renamed in the active VCS working copy while preserving span-less workspace diagnostics. Supports Jujutsu (`jj`); Git (`git`) support is planned and not yet implemented.
 
----
+## 3. Contract
 
-## 2. Invariants and Architectural Guarantees
+- **Library & CLI Surface**: The authoritative public library and CLI surface is tracked in [API.md](API.md).
+- **Output Formats**: Supports `console`, `json`, and `markdown` rendering via `miette` and a Markdown summary table.
+- **Exit Codes**:
+  - `0`: Completed with no findings meeting or exceeding the configured failure threshold (`warnings` or `errors`).
+  - `1`: One or more findings met or exceeded the failure threshold.
+  - `2`: Operational failure (missing target path, API manifest error, VCS failure, or I/O error).
 
-1. **Normalized Diagnostic Stream**: Regardless of the underlying tool's native output format, all findings must be parsed and represented as `purist::Diagnostic` items containing a standardized rule identifier, severity (`Error`, `Warning`, `Info`, `Hint`), source code span (`Span`), message, and optional suggested fix.
-2. **Centralized Process Execution**: In compliance with `purist::centralized_command_execution`, all external process invocations (`std::process::Command::new`) must be isolated within dedicated tool runner modules under `crates/check/src/tools/`.
-3. **Resilience & Graceful Degradation ("If Available")**:
-   - Optional external checkers/formatters (`prettier`, `mdformat`, `taplo`, `cargo-audit`) probe availability before running.
-   - If an optional tool is missing from the environment, it is skipped cleanly or backed by in-process syntax verification without failing the suite.
-   - If `cargo-audit` fails to acquire the network lock, it automatically retries with `--no-fetch`.
-4. **Deterministic Exit Codes**:
-   - Exit code `0`: Check execution succeeded and no violations exceeded the configured `--fail-on` threshold.
-   - Exit code `1`: Quality, style, or security violations were detected that meet or exceed the `--fail-on` threshold.
-   - Exit code `2`: Operational error (e.g., target directory not found, invalid command-line arguments, or VCS failure when `--changed-only` is requested).
-5. **Format Transparency**: Supports all standard diagnostic output formats (`console`, `json`, `markdown`), delegating formatting to `purist::render_report`.
-6. **No Library Output Side Effects**: In compliance with `purist::no_println_in_libraries`, library functions must not emit unbuffered `println!` or `eprintln!` directly; execution produces a `DiagnosticReport` or writes to an injected `&mut dyn std::io::Write`.
+## 4. Invariants
 
----
+1. **Direct `miette` Diagnostics**: All tool findings are concrete `miette::Diagnostic` types flattened into a single top-level enum, embedding upstream `purist` and `api-manifest` diagnostics directly without adapter wrappers or duplicated fields.
+2. **Centralized Subprocess Execution**: All external command invocations are isolated in dedicated tool modules.
+3. **Graceful Degradation**: Missing optional tools (`prettier`, `mdformat`, `taplo`, `cargo-audit`) or missing `Cargo.lock` degrade cleanly without crashing the aggregator.
+4. **No Library Output Side Effects**: Library execution returns diagnostics or writes only to an injected writer rather than printing directly to stdout/stderr.
+5. **Optional Fancy Rendering**: Terminal rendering dependencies are gated behind the default `fancy` feature (required only by the binary target).
 
-## 3. Command Line Interface Specification
+## 5. Design Decisions
 
-```
-code-review check [OPTIONS]
-
-Options:
-      --path <PATH>              Path to target workspace or crate directory [default: .]
-      --format <FORMAT>          Output format: console, json, markdown [default: console]
-      --fail-on <LEVEL>          Severity threshold triggering non-zero exit: warnings, errors [default: warnings]
-      --changed-only             Filter diagnostics to only files modified in Jujutsu working copy
-      --skip-fmt                 Skip running cargo fmt
-      --skip-clippy              Skip running cargo clippy
-      --skip-purist              Skip running purist AST linter (alias: --skip-opinionated)
-      --skip-audit               Skip running cargo audit
-      --skip-markdown            Skip running markdown format/lint checks
-      --skip-toml                Skip running TOML format/lint checks
-      --skip-json                Skip running JSON format/lint checks
-  -q, --quiet                    Silence non-essential status messages
-  -h, --help                     Print help
-```
-
----
-
-## 4. Subprocess Runners & Parsers
-
-### 4.1 Rustfmt Runner (`tools/cargo_fmt.rs`)
-
-- **Execution**: `cargo fmt --check [--manifest-path <path>]`
-- **Output Parsing**:
-  - Exit code `0`: No formatting violations.
-  - Exit code `1`: Parse stderr/stdout for `Diff in <file>:<line>:` (Rust 1.100+) and `Diff in <file> at line <line>:` patterns.
-  - Generates diagnostics with `rule: "fmt::formatting"`, `severity: Severity::Warning`, and a suggested fix `"Run 'cargo fmt' to format this file"`.
-
-### 4.2 Cargo Clippy Runner (`tools/cargo_clippy.rs`)
-
-- **Execution**: `cargo clippy --all-targets --all-features --message-format=json`
-- **Output Parsing**:
-  - Parses Cargo manifest lint diagnostics (`cargo::*`, such as `cargo::unused_dependencies` and `cargo::non_kebab_case_packages`) emitted on `stderr`, extracting rule code, severity, `Cargo.toml` span, and help suggestions.
-  - Reads line-delimited JSON objects on `stdout`.
-  - Filters for messages where `reason == "compiler-message"`.
-  - Extracts `code.code` as the diagnostic rule identifier (e.g., `clippy::unwrap_used`, `clippy::redundant_clone`).
-  - Maps `level` (`"error"` -> `Severity::Error`, `"warning"` -> `Severity::Warning`, `"note"` -> `Severity::Info`, `"help"` -> `Severity::Hint`).
-  - Extracts the primary span (`is_primary == true`) for file name and line/column coordinates.
-  - Extracts suggested replacement code from primary span or child suggestions.
-
-### 4.3 Cargo Audit Runner (`tools/cargo_audit.rs`)
-
-- **Execution**: `cargo audit --json` (with automatic fallback to `cargo audit --no-fetch --json`)
-- **Output Parsing**:
-  - Parses JSON output object.
-  - Iterates over `vulnerabilities.list`, mapping each advisory to `rule: "audit::advisory"`, `severity: Severity::Error`, description, and affected package.
-  - Iterates over `warnings`, mapping unmaintained or unsound crate notices to `rule: "audit::warning"`, `severity: Severity::Warning`.
-  - If the `cargo-audit` binary is not found, records an informational diagnostic.
-
-### 4.4 Purist AST Runner (`tools/purist.rs`)
-
-- **Execution**: Invokes `purist::PuristEngine::check_path` directly in-process.
-- **Diagnostics**: Directly aggregates all findings from the custom AST-based architecture, style, and hygiene rules.
-- **Compatibility**: Aliased as `OpinionatedRunner` for backwards compatibility.
-
-### 4.5 Markdown Runner (`tools/markdown.rs`)
-
-- **Execution**: Probes for `prettier --check` (or `mdformat --check`). If unavailable, skips cleanly.
-- **Output Parsing**:
-  - Parses formatting warnings into `rule: "fmt::markdown"`, `severity: Severity::Warning`, and suggested write command.
-  - Parses syntax errors into `rule: "fmt::markdown"`, `severity: Severity::Error`.
-
-### 4.6 TOML Runner (`tools/toml.rs`)
-
-- **Execution**: Probes for `taplo fmt --check`. If unavailable, executes in-process syntax validation via `toml_edit`.
-- **Output Parsing**:
-  - Formatting violations mapped to `rule: "fmt::toml"`, `severity: Severity::Warning`.
-  - Syntax errors mapped to `rule: "toml::syntax"`, `severity: Severity::Error`.
-
-### 4.7 JSON Runner (`tools/json.rs`)
-
-- **Execution**: Probes for `prettier --check`. If unavailable, executes in-process syntax validation via `serde_json`.
-- **Output Parsing**:
-  - Formatting violations mapped to `rule: "fmt::json"`, `severity: Severity::Warning`.
-  - Syntax errors mapped to `rule: "json::syntax"`, `severity: Severity::Error`.
-
-### 4.8 API Manifest Drift Runner (`tools/api.rs`)
-
-- **Execution**: Discovers checked-in `API.md` files across the target workspace or crate and compares them against the active codebase using `api_manifest::ApiManifest::read_from_file`, `ApiManifest::extract_from_crate`, and `ApiManifest::diff`.
-- **Diagnostics**:
-  - Breaking drift (removals or signature modifications) mapped to `rule: "api::drift::breaking"`, `severity: Severity::Error`.
-  - Non-breaking additions mapped to `rule: "api::drift::addition"`, `severity: Severity::Warning`.
-  - Manifest parsing or extraction errors mapped to `rule: "api::manifest_parse_error"` / `"api::extraction_error"`, `severity: Severity::Error`.
-
-### 4.9 Jujutsu VCS Filter (`tools/vcs_jj.rs`)
-
-- **Execution**: `jj --no-pager diff --summary`
-- **Parsing**:
-  - Recognizes summary status codes:
-    - `M <file>` (modified)
-    - `A <file>` (added)
-    - `C <old> -> <new>` (copied)
-    - `R <old> -> <new>` (renamed)
-  - Produces a set of modified canonicalized file paths.
-  - Diagnostics targeting files outside this set are filtered out of the final report. Diagnostics with no associated file span are preserved.
-
----
-
-## 5. Error Taxonomy
-
-```rust
-#[derive(Debug, thiserror::Error)]
-pub enum CheckError {
-    #[error("Target path '{0}' was not found")]
-    PathNotFound(std::path::PathBuf),
-
-    #[error("Jujutsu VCS error: {0}")]
-    Vcs(#[from] JjError),
-
-    #[error("I/O error during check execution: {0}")]
-    Io(#[from] std::io::Error),
-
-    #[error("Check violations found ({count} issues exceed failure threshold)")]
-    ViolationsFound { count: usize },
-}
-```
-
----
-
-## 6. Testing Strategy
-
-1. **Unit Tests**:
-   - `cargo_fmt` parser tests with mock diff output.
-   - `cargo_clippy` JSON stream parser tests with mock compiler messages (errors, warnings, spans, suggestions).
-   - `cargo_audit` JSON parser tests with mock advisory and warning payloads.
-   - `purist` runner tests verifying clean code and lint violation detection.
-   - `markdown`, `toml`, and `json` runner tests verifying parser behavior and in-process fallback.
-   - `vcs_jj` parser tests with various diff summary formats (M, A, R, C, D).
-   - Filter logic tests verifying `--changed-only` and `--fail-on`.
-2. **Integration Tests**:
-   - Running `CheckCommand` on a clean mock crate verifying exit code 0.
-   - Running `CheckCommand` on a mock crate containing clippy/fmt violations verifying exit code 1.
-   - CLI parsing tests verifying all flags and default options.
+- [0001 — Adopt `miette::Diagnostic` Directly](decisions/0001-adopt-miette-diagnostics-directly.md)
+- [0002 — Centralized Tool Execution and Graceful Degradation](decisions/0002-centralized-tool-execution-and-graceful-degradation.md)

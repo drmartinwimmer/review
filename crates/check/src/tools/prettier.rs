@@ -1,6 +1,6 @@
 use super::file_utils::{VersionProbeCommand, command_error_to_io, normalize_path};
+use crate::diagnostics::Span;
 use clapback::{Command, CommandExt as _};
-use purist::Span;
 use std::io;
 use std::path::{Path, PathBuf};
 

@@ -10,21 +10,39 @@
 
 ### Enums
 
-- `pub enum CheckError { PathNotFound(PathBuf), Vcs(JjError), Api(ApiError), Io(std :: io :: Error), ViolationsFound { count: usize } }` — _Error type for check aggregator execution._
+- `pub enum CheckDiagnostic { Fmt(FmtDiagnostic), Clippy(ClippyDiagnostic), Purist(PuristDiagnostic), Audit(AuditDiagnostic), Markdown(MarkdownDiagnostic), Toml(TomlDiagnostic), Json(JsonDiagnostic), Api(ApiManifestDiagnostic) }` — _Top-level `miette::Diagnostic` enum encompassing all findings produced by `code-review-check`._
+- `pub enum CheckError { PathNotFound(PathBuf), Vcs(JjError), Api(ApiManifestError), Io(io :: Error), ViolationsFound { count: usize } }` — _Error type for check aggregator execution._
 - `pub enum FailOn { Warnings, Errors }` — _Severity threshold triggering non-zero exit code._
+
+### Functions
+
+- `pub fn render_diagnostics(diagnostics: & [CheckDiagnostic], format: OutputFormat, writer: & mut dyn Write) -> io :: Result < () >` — _Renders a slice of [`CheckDiagnostic`] findings to the given writer in the requested format._
 
 ### Methods
 
-- `pub fn CheckCommand::execute(self) -> Result < DiagnosticReport , CheckError >` — _Executes all configured checking tools and returns the aggregated diagnostic report._
+- `pub fn CheckCommand::execute(self) -> Result < Vec < CheckDiagnostic > , CheckError >` — _Executes all configured checking tools and returns the aggregated diagnostics._
 - `pub fn CheckCommand::format(& self) -> Option < OutputFormat >` — _Returns the configured output format, if specified._
 - `pub fn CheckCommand::new(path: Option < PathBuf >, quiet: bool) -> Self` — _Creates a new `CheckCommand` instance with default options._
-- `pub fn CheckCommand::run(self) -> Result < () , CheckError >` — _Runs the check aggregator, rendering reports and returning violation errors._
+- `pub fn CheckCommand::run(self) -> Result < () , CheckError >` — _Runs the check aggregator, rendering diagnostics and returning violation errors._
 - `pub fn CheckCommand::with_format(mut self, format: OutputFormat) -> Self` — _Sets the output format._
+- `pub fn CheckDiagnostic::file_path(& self) -> Option < & Path >` — _Returns the file path associated with this diagnostic, if anchored to a file._
 
 ### Re-exports
 
-- `pub use tools::ApiError;`
+- `pub use api_manifest::ApiManifestDiagnostic;`
+- `pub use api_manifest::ApiManifestError;`
+- `pub use tools::AuditDiagnostic;`
+- `pub use tools::ClippyDiagnostic;`
+- `pub use diagnostics::Diagnostic;`
+- `pub use tools::FmtDiagnostic;`
 - `pub use tools::JjError;`
+- `pub use tools::JsonDiagnostic;`
+- `pub use tools::MarkdownDiagnostic;`
+- `pub use diagnostics::OutputFormat;`
+- `pub use purist::PuristDiagnostic;`
+- `pub use diagnostics::Severity;`
+- `pub use diagnostics::Span;`
+- `pub use tools::TomlDiagnostic;`
 
 ## 2. CLI API
 

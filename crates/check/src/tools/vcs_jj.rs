@@ -1,5 +1,5 @@
+use crate::diagnostics::CheckDiagnostic;
 use clapback::{Command, CommandError, CommandExt as _};
-use purist::{Diagnostic, DiagnosticReport};
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -81,7 +81,7 @@ impl JjCommand {
 }
 
 /// Parses the output of `jj --no-pager diff --summary` into a set of file paths.
-pub fn parse_jj_diff_summary(output: &str, base_dir: &Path) -> HashSet<PathBuf> {
+pub(crate) fn parse_jj_diff_summary(output: &str, base_dir: &Path) -> HashSet<PathBuf> {
     let mut files = HashSet::new();
 
     for line in output.lines() {
@@ -90,12 +90,6 @@ pub fn parse_jj_diff_summary(output: &str, base_dir: &Path) -> HashSet<PathBuf> 
             continue;
         }
 
-        // Summary format:
-        // M path/to/file
-        // A path/to/file
-        // D path/to/file (deleted - ignored for linting)
-        // R old/path -> new/path
-        // C old/path -> new/path
         let mut parts = trimmed.split_whitespace();
         let Some(status) = parts.next() else {
             continue;
@@ -108,7 +102,6 @@ pub fn parse_jj_diff_summary(output: &str, base_dir: &Path) -> HashSet<PathBuf> 
                 }
             }
             "R" | "C" => {
-                // Find target path after "->"
                 let rest: Vec<&str> = parts.collect();
                 if let Some(pos) = rest.iter().position(|&s| s == "->")
                     && let Some(target_path) = rest.get(pos + 1)
@@ -116,7 +109,6 @@ pub fn parse_jj_diff_summary(output: &str, base_dir: &Path) -> HashSet<PathBuf> 
                     insert_normalized_path(&mut files, target_path, base_dir);
                 }
             }
-            // Deletions and other statuses do not produce modified files for linting
             _ => {}
         }
     }
@@ -128,70 +120,60 @@ fn insert_normalized_path(set: &mut HashSet<PathBuf>, path_str: &str, base_dir: 
     let raw = PathBuf::from(path_str);
     set.insert(raw.clone());
 
-    // Also insert relative to base_dir if base_dir is non-empty
     if base_dir != Path::new(".") && !base_dir.as_os_str().is_empty() {
         set.insert(base_dir.join(&raw));
     }
 }
 
-/// Filters diagnostics in a `DiagnosticReport` to only those referencing changed files.
-/// Diagnostics without source code spans (e.g. workspace-wide errors) are preserved.
-pub fn filter_diagnostics_by_changed_files(
-    report: DiagnosticReport,
+/// Filters diagnostics to only those referencing changed files, preserving span-less diagnostics.
+pub(crate) fn filter_by_changed_files(
+    diagnostics: Vec<CheckDiagnostic>,
     changed_files: &HashSet<PathBuf>,
     base_dir: &Path,
-) -> DiagnosticReport {
+) -> Vec<CheckDiagnostic> {
     if changed_files.is_empty() {
-        // Retain only span-less diagnostics
-        let spanless: Vec<Diagnostic> = report
-            .diagnostics
+        return diagnostics
             .into_iter()
-            .filter(|d| d.span.is_none())
+            .filter(|diag| diag.file_path().is_none())
             .collect();
-        return DiagnosticReport::new(spanless);
     }
 
-    let filtered: Vec<Diagnostic> = report
-        .diagnostics
+    diagnostics
         .into_iter()
-        .filter(|diag| {
-            let Some(span) = &diag.span else {
-                return true;
-            };
+        .filter(|diag| is_diagnostic_in_changed_files(diag, changed_files, base_dir))
+        .collect()
+}
 
-            let file = &span.file;
+fn is_diagnostic_in_changed_files(
+    diag: &CheckDiagnostic,
+    changed_files: &HashSet<PathBuf>,
+    base_dir: &Path,
+) -> bool {
+    let Some(file) = diag.file_path() else {
+        return true;
+    };
 
-            // Direct match
-            if changed_files.contains(file) {
-                return true;
-            }
+    if changed_files.contains(file) {
+        return true;
+    }
 
-            // Relative match against base_dir
-            if let Ok(rel) = file.strip_prefix(base_dir)
-                && changed_files.contains(rel)
-            {
-                return true;
-            }
+    if let Ok(rel) = file.strip_prefix(base_dir)
+        && changed_files.contains(rel)
+    {
+        return true;
+    }
 
-            // Match if any changed file ends with this file path
-            for changed in changed_files {
-                if file.ends_with(changed) || changed.ends_with(file) {
-                    return true;
-                }
-            }
-
-            false
-        })
-        .collect();
-
-    DiagnosticReport::new(filtered)
+    changed_files
+        .iter()
+        .any(|changed| file.ends_with(changed) || changed.ends_with(file))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::{Diagnostic, Span};
+    use crate::tools::{ClippyDiagnostic, FmtDiagnostic};
     use googletest::prelude::*;
-    use purist::{Severity, Span};
 
     #[googletest::test]
     fn jj_command_builds_expected_display_and_cwd() {
@@ -238,29 +220,31 @@ C template.rs -> generated.rs
         let mut changed = HashSet::new();
         changed.insert(PathBuf::from("src/main.rs"));
 
-        let report = DiagnosticReport::new(vec![
-            Diagnostic::new("rule::keep", Severity::Warning, "in changed file")
-                .with_span(Span::new("src/main.rs", 10, 1, 10, 1)),
-            Diagnostic::new("rule::drop", Severity::Warning, "in unchanged file")
-                .with_span(Span::new("src/other.rs", 5, 1, 5, 1)),
-            Diagnostic::new("rule::global", Severity::Error, "workspace global"),
-        ]);
+        let diagnostics = vec![
+            CheckDiagnostic::from(FmtDiagnostic::FormattingDiff {
+                span: Span::new("src/main.rs", 10, 1, 10, 1),
+            }),
+            CheckDiagnostic::from(FmtDiagnostic::FormattingDiff {
+                span: Span::new("src/other.rs", 5, 1, 5, 1),
+            }),
+            CheckDiagnostic::from(ClippyDiagnostic::ExecutionFailure {
+                details: "workspace global".to_string(),
+            }),
+        ];
 
-        let filtered = filter_diagnostics_by_changed_files(report, &changed, Path::new("."));
+        let filtered = filter_by_changed_files(diagnostics, &changed, Path::new("."));
 
-        assert_that!(filtered.diagnostics.len(), eq(2));
-        let first = filtered
-            .diagnostics
-            .first()
-            .ok_or("expected first diagnostic")?;
-        let second = filtered
-            .diagnostics
-            .get(1)
-            .ok_or("expected second diagnostic")?;
-        assert_that!(&first.rule, eq("rule::keep"));
-        assert_that!(&second.rule, eq("rule::global"));
-        assert_that!(filtered.warning_count(), eq(1));
-        assert_that!(filtered.error_count(), eq(1));
+        assert_that!(filtered.len(), eq(2));
+        let first = filtered.first().ok_or("expected first diagnostic")?;
+        let second = filtered.get(1).ok_or("expected second diagnostic")?;
+        assert_that!(
+            first.code().map(|c| c.to_string()),
+            some(eq("fmt::formatting"))
+        );
+        assert_that!(
+            second.code().map(|c| c.to_string()),
+            some(eq("clippy::execution"))
+        );
         Ok(())
     }
 
@@ -268,16 +252,22 @@ C template.rs -> generated.rs
     fn filter_diagnostics_with_empty_changed_set_drops_file_diagnostics()
     -> Result<(), Box<dyn std::error::Error>> {
         let empty_changed = HashSet::new();
-        let report = DiagnosticReport::new(vec![
-            Diagnostic::new("rule::file", Severity::Warning, "file diagnostic")
-                .with_span(Span::new("src/lib.rs", 1, 1, 1, 1)),
-            Diagnostic::new("rule::global", Severity::Error, "global diagnostic"),
-        ]);
+        let diagnostics = vec![
+            CheckDiagnostic::from(FmtDiagnostic::FormattingDiff {
+                span: Span::new("src/lib.rs", 1, 1, 1, 1),
+            }),
+            CheckDiagnostic::from(ClippyDiagnostic::ExecutionFailure {
+                details: "global diagnostic".to_string(),
+            }),
+        ];
 
-        let filtered = filter_diagnostics_by_changed_files(report, &empty_changed, Path::new("."));
-        assert_that!(filtered.diagnostics.len(), eq(1));
-        let first = filtered.diagnostics.first().ok_or("expected diagnostic")?;
-        assert_that!(&first.rule, eq("rule::global"));
+        let filtered = filter_by_changed_files(diagnostics, &empty_changed, Path::new("."));
+        assert_that!(filtered.len(), eq(1));
+        let first = filtered.first().ok_or("expected diagnostic")?;
+        assert_that!(
+            first.code().map(|c| c.to_string()),
+            some(eq("clippy::execution"))
+        );
         Ok(())
     }
 }

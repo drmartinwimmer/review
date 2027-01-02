@@ -9,6 +9,7 @@ repository = "https://github.com/drmartinwimmer/review"
 
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
+miette = "7.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml_edit = "0.25"
@@ -17,8 +18,8 @@ googletest = "0.15"
 tempfile = "3"
 code-review-configure-lints = { path = "crates/configure-lints", version = "0.2.0" }
 code-review-check = { path = "crates/check", version = "0.2.0" }
-purist = "0.11.0"
-api-manifest = "0.4.0"
+purist = { version = "0.13.1", default-features = false }
+api-manifest = { version = "0.5.0", default-features = false }
 clapback = "0.2.0"
 code-review-coverage = { path = "crates/coverage", version = "0.2.0" }
 

@@ -1,12 +1,51 @@
 use super::file_utils::{
     VersionProbeCommand, command_error_to_io, find_files_with_extensions, normalize_path,
 };
+use crate::diagnostics::Span;
 use clapback::{Command, CommandExt as _};
-use purist::{Diagnostic, Severity, Span};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
+
+/// Diagnostics emitted by the TOML check.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, miette::Diagnostic)]
+pub enum TomlDiagnostic {
+    /// TOML file does not match Taplo formatting rules.
+    #[error(
+        "TOML formatting in '{}' does not conform to taplo standards",
+        span.file.display()
+    )]
+    #[diagnostic(
+        code(fmt::toml),
+        severity(Warning),
+        help("Run 'taplo fmt {}' to format", span.file.display())
+    )]
+    Formatting {
+        #[source_code]
+        #[label]
+        span: Span,
+    },
+
+    /// TOML syntax error reported by Taplo or `toml_edit`.
+    #[error("TOML syntax error in '{}': {details}", span.file.display())]
+    #[diagnostic(code(toml::syntax), severity(Error))]
+    SyntaxError {
+        details: String,
+        #[source_code]
+        #[label]
+        span: Span,
+    },
+}
+
+impl TomlDiagnostic {
+    /// Returns the source [`Span`] associated with this diagnostic.
+    pub const fn span(&self) -> &Span {
+        match self {
+            Self::Formatting { span } | Self::SyntaxError { span, .. } => span,
+        }
+    }
+}
 
 /// Subcommands supported by `taplo`.
 #[derive(clapback::Subcommand, Debug, Clone, PartialEq, Eq)]
@@ -40,7 +79,7 @@ impl TaploCommand {
     }
 
     /// Executes `taplo fmt --check` and parses formatting and syntax diagnostics.
-    pub(crate) fn run(self, base_dir: &Path) -> io::Result<Vec<Diagnostic>> {
+    pub(crate) fn run(self, base_dir: &Path) -> io::Result<Vec<TomlDiagnostic>> {
         let output = self.output_unchecked().map_err(command_error_to_io)?;
         let combined = format!("{}\n{}", output.stdout_lossy(), output.stderr_lossy());
         Ok(parse_taplo_output(&combined, base_dir))
@@ -62,7 +101,7 @@ impl TomlCheck {
     }
 
     /// Executes TOML checks using `taplo` if available, or in-process syntax validation.
-    pub(crate) fn run(self) -> io::Result<Vec<Diagnostic>> {
+    pub(crate) fn run(self) -> io::Result<Vec<TomlDiagnostic>> {
         let files = find_files_with_extensions(&self.target_path, &["toml"]);
         if files.is_empty() {
             return Ok(Vec::new());
@@ -76,7 +115,7 @@ impl TomlCheck {
     }
 }
 
-fn check_syntax_in_process(files: &[PathBuf], base_dir: &Path) -> Vec<Diagnostic> {
+fn check_syntax_in_process(files: &[PathBuf], base_dir: &Path) -> Vec<TomlDiagnostic> {
     let mut diagnostics = Vec::new();
 
     for file in files {
@@ -86,15 +125,10 @@ fn check_syntax_in_process(files: &[PathBuf], base_dir: &Path) -> Vec<Diagnostic
 
         if let Err(err) = content.parse::<DocumentMut>() {
             let normalized = normalize_path(file, base_dir);
-            let span = Span::new(normalized, 1, 1, 1, 1);
-            diagnostics.push(
-                Diagnostic::new(
-                    "toml::syntax",
-                    Severity::Error,
-                    format!("TOML syntax error in '{}': {err}", file.display()),
-                )
-                .with_span(span),
-            );
+            diagnostics.push(TomlDiagnostic::SyntaxError {
+                details: err.to_string(),
+                span: Span::new(normalized, 1, 1, 1, 1),
+            });
         }
     }
 
@@ -102,7 +136,7 @@ fn check_syntax_in_process(files: &[PathBuf], base_dir: &Path) -> Vec<Diagnostic
 }
 
 /// Parses the output of `taplo fmt --check` or `taplo check`.
-pub(crate) fn parse_taplo_output(output: &str, base_dir: &Path) -> Vec<Diagnostic> {
+pub(crate) fn parse_taplo_output(output: &str, base_dir: &Path) -> Vec<TomlDiagnostic> {
     let mut diagnostics = Vec::new();
 
     for line in output.lines() {
@@ -110,32 +144,19 @@ pub(crate) fn parse_taplo_output(output: &str, base_dir: &Path) -> Vec<Diagnosti
 
         // Taplo fmt output: "error: file not formatted: /path/to/file.toml"
         if let Some(rest) = trimmed.strip_prefix("error: file not formatted: ") {
-            let file_str = rest.trim();
-            let normalized = normalize_path(Path::new(file_str), base_dir);
-            let span = Span::new(normalized, 1, 1, 1, 1);
-            diagnostics.push(
-                Diagnostic::new(
-                    "fmt::toml",
-                    Severity::Warning,
-                    format!("TOML formatting in '{file_str}' does not conform to taplo standards"),
-                )
-                .with_span(span)
-                .with_suggested_fix(format!("Run 'taplo fmt {file_str}' to format")),
-            );
+            let normalized = normalize_path(Path::new(rest.trim()), base_dir);
+            diagnostics.push(TomlDiagnostic::Formatting {
+                span: Span::new(normalized, 1, 1, 1, 1),
+            });
         } else if let Some(rest) = trimmed.strip_prefix("error: ")
             && let Some((file_str, msg)) = rest.split_once(':')
             && file_str.ends_with(".toml")
         {
             let normalized = normalize_path(Path::new(file_str.trim()), base_dir);
-            let span = Span::new(normalized, 1, 1, 1, 1);
-            diagnostics.push(
-                Diagnostic::new(
-                    "toml::syntax",
-                    Severity::Error,
-                    format!("TOML syntax error in '{file_str}': {}", msg.trim()),
-                )
-                .with_span(span),
-            );
+            diagnostics.push(TomlDiagnostic::SyntaxError {
+                details: msg.trim().to_string(),
+                span: Span::new(normalized, 1, 1, 1, 1),
+            });
         }
     }
 
@@ -145,6 +166,7 @@ pub(crate) fn parse_taplo_output(output: &str, base_dir: &Path) -> Vec<Diagnosti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::{Diagnostic, Severity};
     use googletest::prelude::*;
     use tempfile::tempdir;
 
@@ -164,11 +186,11 @@ error: invalid.toml: unexpected symbol at line 5
         let diags = parse_taplo_output(sample, Path::new("."));
         expect_that!(diags.len(), eq(2));
         let d0 = diags.first().ok_or("missing diag 0")?;
-        expect_that!(&d0.rule, eq("fmt::toml"));
-        expect_that!(d0.severity, eq(Severity::Warning));
+        expect_that!(d0.code().map(|c| c.to_string()), some(eq("fmt::toml")));
+        expect_that!(d0.severity(), some(eq(Severity::Warning)));
         let d1 = diags.get(1).ok_or("missing diag 1")?;
-        expect_that!(&d1.rule, eq("toml::syntax"));
-        expect_that!(d1.severity, eq(Severity::Error));
+        expect_that!(d1.code().map(|c| c.to_string()), some(eq("toml::syntax")));
+        expect_that!(d1.severity(), some(eq(Severity::Error)));
         Ok(())
     }
 
@@ -193,8 +215,8 @@ error: invalid.toml: unexpected symbol at line 5
 
         expect_that!(diags.len(), eq(1));
         let d0 = diags.first().ok_or("missing diag 0")?;
-        expect_that!(&d0.rule, eq("toml::syntax"));
-        expect_that!(d0.severity, eq(Severity::Error));
+        expect_that!(d0.code().map(|c| c.to_string()), some(eq("toml::syntax")));
+        expect_that!(d0.severity(), some(eq(Severity::Error)));
         Ok(())
     }
 }

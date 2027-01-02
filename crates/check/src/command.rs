@@ -1,10 +1,16 @@
-use crate::tools::{
-    ApiError, ApiRunner, CargoAuditCommand, CargoClippyCommand, CargoFmtCommand, JjCommand,
-    JjError, JsonCheck, MarkdownCheck, PuristRunner, TomlCheck,
-    filter_diagnostics_by_changed_files,
-};
+use crate::diagnostics::{CheckDiagnostic, OutputFormat, count_by_severity, render_diagnostics};
+use crate::tools::JjError;
+use crate::tools::cargo_audit::CargoAuditCommand;
+use crate::tools::cargo_clippy::CargoClippyCommand;
+use crate::tools::cargo_fmt::CargoFmtCommand;
+use crate::tools::json::JsonCheck;
+use crate::tools::markdown::MarkdownCheck;
+use crate::tools::toml::TomlCheck;
+use crate::tools::vcs_jj::{JjCommand, filter_by_changed_files};
+use api_manifest::{ApiManifest, ApiManifestError};
 use clap::Args;
-use purist::{DiagnosticReport, OutputFormat, render_report};
+use purist::PuristEngine;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Severity threshold triggering non-zero exit code.
@@ -38,10 +44,10 @@ pub enum CheckError {
     Vcs(#[from] JjError),
 
     #[error("API manifest check error: {0}")]
-    Api(#[from] ApiError),
+    Api(#[from] ApiManifestError),
 
     #[error("I/O error during check execution: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
 
     #[error("Check violations found ({count} issues exceed failure threshold)")]
     ViolationsFound { count: usize },
@@ -193,80 +199,110 @@ impl CheckCommand {
         self.format
     }
 
-    /// Executes all configured checking tools and returns the aggregated diagnostic report.
-    pub fn execute(self) -> Result<DiagnosticReport, CheckError> {
+    /// Executes all configured checking tools and returns the aggregated diagnostics.
+    pub fn execute(self) -> Result<Vec<CheckDiagnostic>, CheckError> {
         let target_dir = self.path.as_deref().unwrap_or_else(|| Path::new("."));
 
         if !target_dir.exists() {
             return Err(CheckError::PathNotFound(target_dir.to_path_buf()));
         }
 
-        let mut all_diags = Vec::new();
+        let mut diagnostics = Vec::new();
 
         if self.fmt {
-            all_diags.extend(CargoFmtCommand::new(target_dir).run()?);
+            diagnostics.extend(
+                CargoFmtCommand::new(target_dir)
+                    .run()?
+                    .into_iter()
+                    .map(Into::into),
+            );
         }
 
         if self.clippy {
-            all_diags.extend(CargoClippyCommand::new(target_dir).run()?);
+            diagnostics.extend(
+                CargoClippyCommand::new(target_dir)
+                    .run()?
+                    .into_iter()
+                    .map(Into::into),
+            );
         }
 
         if self.purist {
-            all_diags.extend(PuristRunner::new(target_dir).run()?.diagnostics);
+            let purist_diags = PuristEngine::new().check_path(target_dir)?.diagnostics;
+            diagnostics.extend(purist_diags.into_iter().map(Into::into));
         }
 
         if self.audit {
-            all_diags.extend(CargoAuditCommand::new(target_dir).run()?);
+            diagnostics.extend(
+                CargoAuditCommand::new(target_dir)
+                    .run()?
+                    .into_iter()
+                    .map(Into::into),
+            );
         }
 
         if self.markdown {
-            all_diags.extend(MarkdownCheck::new(target_dir).run()?);
+            diagnostics.extend(
+                MarkdownCheck::new(target_dir)
+                    .run()?
+                    .into_iter()
+                    .map(Into::into),
+            );
         }
 
         if self.toml {
-            all_diags.extend(TomlCheck::new(target_dir).run()?);
+            diagnostics.extend(
+                TomlCheck::new(target_dir)
+                    .run()?
+                    .into_iter()
+                    .map(Into::into),
+            );
         }
 
         if self.json {
-            all_diags.extend(JsonCheck::new(target_dir).run()?);
+            diagnostics.extend(
+                JsonCheck::new(target_dir)
+                    .run()?
+                    .into_iter()
+                    .map(Into::into),
+            );
         }
 
         if self.api {
-            all_diags.extend(ApiRunner::new(target_dir).run()?);
+            diagnostics.extend(
+                ApiManifest::check_path(target_dir)?
+                    .into_iter()
+                    .map(Into::into),
+            );
         }
-
-        let aggregated = DiagnosticReport::new(all_diags);
 
         if self.changed_only {
             let changed_files = JjCommand::diff_summary(target_dir).run()?;
-            Ok(filter_diagnostics_by_changed_files(
-                aggregated,
+            Ok(filter_by_changed_files(
+                diagnostics,
                 &changed_files,
                 target_dir,
             ))
         } else {
-            Ok(aggregated)
+            Ok(diagnostics)
         }
     }
 
-    /// Runs the check aggregator, rendering reports and returning violation errors.
+    /// Runs the check aggregator, rendering diagnostics and returning violation errors.
     pub fn run(self) -> Result<(), CheckError> {
         let format = self.format.unwrap_or(OutputFormat::Console);
         let fail_on = self.fail_on;
-        let report = self.execute()?;
+        let diagnostics = self.execute()?;
 
-        render_report(&report, format, &mut std::io::stdout())?;
+        render_diagnostics(&diagnostics, format, &mut io::stdout())?;
 
-        let fails = match fail_on {
-            FailOn::Warnings => report.has_errors() || report.warning_count() > 0,
-            FailOn::Errors => report.has_errors(),
+        let (errors, warnings, _) = count_by_severity(&diagnostics);
+        let count = match fail_on {
+            FailOn::Warnings => errors + warnings,
+            FailOn::Errors => errors,
         };
 
-        if fails {
-            let count = match fail_on {
-                FailOn::Warnings => report.error_count() + report.warning_count(),
-                FailOn::Errors => report.error_count(),
-            };
+        if count > 0 {
             Err(CheckError::ViolationsFound { count })
         } else {
             Ok(())
@@ -277,6 +313,7 @@ impl CheckCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::Diagnostic;
     use clap::Parser;
     use googletest::prelude::*;
     use std::fs;
@@ -363,11 +400,11 @@ mod tests {
     }
 
     #[googletest::test]
-    fn execute_with_all_checks_skipped_returns_empty_report()
+    fn execute_with_all_checks_skipped_returns_empty_diagnostics()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
-        let report = disabled_cmd(temp_dir.path().to_path_buf()).execute()?;
-        assert_that!(report.is_empty(), is_true());
+        let diagnostics = disabled_cmd(temp_dir.path().to_path_buf()).execute()?;
+        assert_that!(diagnostics.is_empty(), is_true());
         Ok(())
     }
 
@@ -382,53 +419,65 @@ mod tests {
     }
 
     #[googletest::test]
-    fn run_with_violation_and_fail_on_warnings_fails() -> Result<(), Box<dyn std::error::Error>> {
+    fn run_with_purist_violation_respects_fail_on_threshold()
+    -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
         let src_dir = temp_dir.path().join("src");
         fs::create_dir_all(&src_dir)?;
         fs::write(
             temp_dir.path().join("Cargo.toml"),
-            "[package]\nname = \"check-viol-warn\"\nversion = \"0.1.0\"\n",
+            "[package]\nname = \"check-viol\"\nversion = \"0.1.0\"\n",
         )?;
-        let bad_file = src_dir.join("lib.rs");
         fs::write(
-            &bad_file,
+            src_dir.join("lib.rs"),
             "pub fn fail() -> Result<(), String> { Err(\"bad\".to_string()) }\n",
         )?;
 
-        let mut cmd = disabled_cmd(temp_dir.path().to_path_buf());
-        cmd.purist = true;
-        cmd.fail_on = FailOn::Warnings;
+        let mut warn_cmd = disabled_cmd(temp_dir.path().to_path_buf());
+        warn_cmd.purist = true;
+        warn_cmd.fail_on = FailOn::Warnings;
 
-        match cmd.run() {
+        match warn_cmd.run() {
             Err(CheckError::ViolationsFound { count }) => {
                 assert_that!(count, eq(1));
             }
             other => return Err(format!("Expected ViolationsFound, got {other:?}").into()),
         }
+
+        let mut err_cmd = disabled_cmd(temp_dir.path().to_path_buf());
+        err_cmd.purist = true;
+        err_cmd.fail_on = FailOn::Errors;
+        assert_that!(err_cmd.run(), ok(anything()));
         Ok(())
     }
 
     #[googletest::test]
-    fn run_with_warning_and_fail_on_errors_succeeds() -> Result<(), Box<dyn std::error::Error>> {
+    fn execute_with_api_drift_emits_api_manifest_diagnostic()
+    -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
         let src_dir = temp_dir.path().join("src");
         fs::create_dir_all(&src_dir)?;
         fs::write(
             temp_dir.path().join("Cargo.toml"),
-            "[package]\nname = \"check-viol-err\"\nversion = \"0.1.0\"\n",
+            "[package]\nname = \"drift-crate\"\nversion = \"0.1.0\"\n",
         )?;
-        let bad_file = src_dir.join("lib.rs");
+        fs::write(src_dir.join("lib.rs"), "// removed\n")?;
         fs::write(
-            &bad_file,
-            "pub fn fail() -> Result<(), String> { Err(\"bad\".to_string()) }\n",
+            temp_dir.path().join("API.md"),
+            "# Public API Manifest: drift-crate (v0.1.0)\n\n## 1. Library API\n\n### Functions\n\n- `pub fn original()`\n",
         )?;
 
         let mut cmd = disabled_cmd(temp_dir.path().to_path_buf());
-        cmd.purist = true;
-        cmd.fail_on = FailOn::Errors;
+        cmd.api = true;
+        let diagnostics = cmd.execute()?;
 
-        assert_that!(cmd.run(), ok(anything()));
+        assert_that!(diagnostics.len(), eq(1));
+        let first = diagnostics.first().ok_or("expected diagnostic")?;
+        assert_that!(
+            first.code().map(|c| c.to_string()),
+            some(eq("api::drift::removal"))
+        );
+        assert_that!(first.severity(), some(eq(miette::Severity::Error)));
         Ok(())
     }
 }

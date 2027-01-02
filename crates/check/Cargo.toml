@@ -10,10 +10,16 @@ readme = "README.md"
 [[bin]]
 name = "check"
 path = "src/main.rs"
+required-features = ["fancy"]
+
+[features]
+default = ["fancy"]
+fancy = ["miette/fancy", "purist/fancy", "api-manifest/fancy"]
 
 [dependencies]
 clap = { workspace = true }
 clapback = { workspace = true }
+miette = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -2,10 +2,48 @@ use super::file_utils::{
     VersionProbeCommand, command_error_to_io, find_files_with_extensions, normalize_path,
 };
 use super::prettier::{PrettierCommand, PrettierFinding};
+use crate::diagnostics::Span;
 use clapback::{Command, CommandExt as _};
-use purist::{Diagnostic, Severity, Span};
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// Diagnostics emitted by the Markdown check.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, miette::Diagnostic)]
+pub enum MarkdownDiagnostic {
+    /// Markdown file does not match formatter standards (`prettier` or `mdformat`).
+    #[error(
+        "Markdown formatting in '{}' does not conform to {tool} standards",
+        span.file.display()
+    )]
+    #[diagnostic(code(fmt::markdown), severity(Warning))]
+    Formatting {
+        tool: &'static str,
+        #[help]
+        fix: String,
+        #[source_code]
+        #[label]
+        span: Span,
+    },
+
+    /// Markdown syntax error reported by Prettier.
+    #[error("Syntax error in '{}': {details}", span.file.display())]
+    #[diagnostic(code(fmt::markdown), severity(Error))]
+    SyntaxError {
+        details: String,
+        #[source_code]
+        #[label]
+        span: Span,
+    },
+}
+
+impl MarkdownDiagnostic {
+    /// Returns the source [`Span`] associated with this diagnostic.
+    pub const fn span(&self) -> &Span {
+        match self {
+            Self::Formatting { span, .. } | Self::SyntaxError { span, .. } => span,
+        }
+    }
+}
 
 /// Declarative `mdformat --check` CLI command built with `clapback`.
 #[derive(Command, Debug, Clone, PartialEq, Eq)]
@@ -28,7 +66,7 @@ impl MdformatCommand {
     }
 
     /// Executes `mdformat --check` and parses unformatted file diagnostics.
-    pub(crate) fn run(self, base_dir: &Path) -> io::Result<Vec<Diagnostic>> {
+    pub(crate) fn run(self, base_dir: &Path) -> io::Result<Vec<MarkdownDiagnostic>> {
         let output = self.output_unchecked().map_err(command_error_to_io)?;
         let combined = format!("{}\n{}", output.stdout_lossy(), output.stderr_lossy());
         Ok(parse_mdformat_output(&combined, base_dir))
@@ -50,7 +88,7 @@ impl MarkdownCheck {
     }
 
     /// Executes Markdown checks using the first available tool (`prettier` or `mdformat`).
-    pub(crate) fn run(self) -> io::Result<Vec<Diagnostic>> {
+    pub(crate) fn run(self) -> io::Result<Vec<MarkdownDiagnostic>> {
         let files = find_files_with_extensions(&self.target_path, &["md"]);
         if files.is_empty() {
             return Ok(Vec::new());
@@ -67,34 +105,24 @@ impl MarkdownCheck {
     }
 }
 
-fn from_prettier_finding(finding: PrettierFinding) -> Diagnostic {
+fn from_prettier_finding(finding: PrettierFinding) -> MarkdownDiagnostic {
     match finding {
         PrettierFinding::Formatting(span) => {
-            let display = span.file.display().to_string();
-            Diagnostic::new(
-                "fmt::markdown",
-                Severity::Warning,
-                format!(
-                    "Markdown formatting in '{display}' does not conform to prettier standards"
-                ),
-            )
-            .with_span(span)
-            .with_suggested_fix(format!("Run 'prettier --write {display}' to format"))
+            let fix = format!("Run 'prettier --write {}' to format", span.file.display());
+            MarkdownDiagnostic::Formatting {
+                tool: "prettier",
+                fix,
+                span,
+            }
         }
         PrettierFinding::SyntaxError { details, span } => {
-            let display = span.file.display().to_string();
-            Diagnostic::new(
-                "fmt::markdown",
-                Severity::Error,
-                format!("Syntax error in '{display}': {details}"),
-            )
-            .with_span(span)
+            MarkdownDiagnostic::SyntaxError { details, span }
         }
     }
 }
 
 /// Parses the output of `mdformat --check`.
-pub(crate) fn parse_mdformat_output(output: &str, base_dir: &Path) -> Vec<Diagnostic> {
+pub(crate) fn parse_mdformat_output(output: &str, base_dir: &Path) -> Vec<MarkdownDiagnostic> {
     let mut diagnostics = Vec::new();
 
     for line in output.lines() {
@@ -104,18 +132,12 @@ pub(crate) fn parse_mdformat_output(output: &str, base_dir: &Path) -> Vec<Diagno
             && let Some((file_str, _)) = rest.split_once("\" is not formatted")
         {
             let normalized = normalize_path(Path::new(file_str), base_dir);
-            let span = Span::new(normalized, 1, 1, 1, 1);
-            diagnostics.push(
-                Diagnostic::new(
-                    "fmt::markdown",
-                    Severity::Warning,
-                    format!(
-                        "Markdown formatting in '{file_str}' does not conform to mdformat standards"
-                    ),
-                )
-                .with_span(span)
-                .with_suggested_fix(format!("Run 'mdformat {file_str}' to format")),
-            );
+            let fix = format!("Run 'mdformat {}' to format", normalized.display());
+            diagnostics.push(MarkdownDiagnostic::Formatting {
+                tool: "mdformat",
+                fix,
+                span: Span::new(normalized, 1, 1, 1, 1),
+            });
         }
     }
 
@@ -125,6 +147,7 @@ pub(crate) fn parse_mdformat_output(output: &str, base_dir: &Path) -> Vec<Diagno
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::{Diagnostic, Severity};
     use crate::tools::prettier::parse_prettier_output;
     use googletest::prelude::*;
 
@@ -141,23 +164,21 @@ mod tests {
 [warn] /workspace/SPEC.md
 [error] /workspace/broken.md: SyntaxError: Unexpected token
 ";
-        let diags: Vec<Diagnostic> = parse_prettier_output(sample, Path::new("/workspace"))
+        let diags: Vec<MarkdownDiagnostic> = parse_prettier_output(sample, Path::new("/workspace"))
             .into_iter()
             .map(from_prettier_finding)
             .collect();
         expect_that!(diags.len(), eq(2));
 
         let d0 = diags.first().ok_or("missing diag 0")?;
-        expect_that!(&d0.rule, eq("fmt::markdown"));
-        expect_that!(d0.severity, eq(Severity::Warning));
-        let span0 = d0.span.as_ref().ok_or("missing span 0")?;
-        expect_that!(span0.file, eq(Path::new("SPEC.md")));
+        expect_that!(d0.code().map(|c| c.to_string()), some(eq("fmt::markdown")));
+        expect_that!(d0.severity(), some(eq(Severity::Warning)));
+        expect_that!(d0.span().file, eq(Path::new("SPEC.md")));
 
         let d1 = diags.get(1).ok_or("missing diag 1")?;
-        expect_that!(&d1.rule, eq("fmt::markdown"));
-        expect_that!(d1.severity, eq(Severity::Error));
-        let span1 = d1.span.as_ref().ok_or("missing span 1")?;
-        expect_that!(span1.file, eq(Path::new("broken.md")));
+        expect_that!(d1.code().map(|c| c.to_string()), some(eq("fmt::markdown")));
+        expect_that!(d1.severity(), some(eq(Severity::Error)));
+        expect_that!(d1.span().file, eq(Path::new("broken.md")));
         Ok(())
     }
 
@@ -171,14 +192,16 @@ Error: File \"/workspace/AGENTS.md\" is not formatted.
         expect_that!(diags.len(), eq(2));
 
         let d0 = diags.first().ok_or("missing diag 0")?;
-        expect_that!(&d0.rule, eq("fmt::markdown"));
-        let span0 = d0.span.as_ref().ok_or("missing span 0")?;
-        expect_that!(span0.file, eq(Path::new("README.md")));
+        expect_that!(d0.code().map(|c| c.to_string()), some(eq("fmt::markdown")));
+        expect_that!(d0.span().file, eq(Path::new("README.md")));
+        expect_that!(
+            d0.help().map(|h| h.to_string()),
+            some(eq("Run 'mdformat README.md' to format"))
+        );
 
         let d1 = diags.get(1).ok_or("missing diag 1")?;
-        expect_that!(&d1.rule, eq("fmt::markdown"));
-        let span1 = d1.span.as_ref().ok_or("missing span 1")?;
-        expect_that!(span1.file, eq(Path::new("AGENTS.md")));
+        expect_that!(d1.code().map(|c| c.to_string()), some(eq("fmt::markdown")));
+        expect_that!(d1.span().file, eq(Path::new("AGENTS.md")));
         Ok(())
     }
 }

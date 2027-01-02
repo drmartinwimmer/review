@@ -1,10 +1,62 @@
 use super::file_utils::command_error_to_io;
+use crate::diagnostics::Span;
 use clapback::{Command, CommandError, CommandExt as _};
-use purist::{Diagnostic, Severity, Span};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// Diagnostics emitted by the `cargo audit` check.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, miette::Diagnostic)]
+pub enum AuditDiagnostic {
+    /// Security vulnerability advisory affecting a locked dependency.
+    #[error("Security vulnerability in {package}: {title} ({id})")]
+    #[diagnostic(code(audit::vulnerability), severity(Error), url("{url}"))]
+    Vulnerability {
+        package: String,
+        id: String,
+        title: String,
+        url: String,
+        #[help]
+        fix: String,
+        #[source_code]
+        #[label]
+        span: Span,
+    },
+
+    /// Non-vulnerability advisory warning (e.g., `unmaintained`, `unsound`, `yanked`).
+    #[error("Security warning [{kind}] for {package}: {title} ({id})")]
+    #[diagnostic(code(audit::warning), severity(Warning))]
+    AdvisoryWarning {
+        kind: String,
+        package: String,
+        id: String,
+        title: String,
+        #[source_code]
+        #[label]
+        span: Span,
+    },
+
+    /// `cargo audit` could not run because `Cargo.lock` or `cargo-audit` was absent.
+    #[error("{reason}")]
+    #[diagnostic(code(audit::skipped), severity(Advice))]
+    Skipped { reason: String },
+
+    /// `cargo audit` exited with an execution error.
+    #[error("{details}")]
+    #[diagnostic(code(audit::error), severity(Warning))]
+    ExecutionFailure { details: String },
+}
+
+impl AuditDiagnostic {
+    /// Returns the source [`Span`] associated with this diagnostic, if any.
+    pub const fn span(&self) -> Option<&Span> {
+        match self {
+            Self::Vulnerability { span, .. } | Self::AdvisoryWarning { span, .. } => Some(span),
+            Self::Skipped { .. } | Self::ExecutionFailure { .. } => None,
+        }
+    }
+}
 
 /// Declarative `cargo audit --json` command built with `clapback`.
 #[derive(Command, Debug, Clone, PartialEq, Eq)]
@@ -49,31 +101,30 @@ impl CargoAuditCommand {
     }
 
     /// Executes `cargo audit --json` (retrying offline with `--no-fetch` on empty failures).
-    pub(crate) fn run(self) -> io::Result<Vec<Diagnostic>> {
+    pub(crate) fn run(self) -> io::Result<Vec<AuditDiagnostic>> {
         let lock_file = self.lock_file();
         if !lock_file.exists() {
-            return Ok(vec![Diagnostic::new(
-                "audit::skipped",
-                Severity::Info,
-                "No Cargo.lock found in target directory; skipping security audit",
-            )]);
+            return Ok(vec![AuditDiagnostic::Skipped {
+                reason: "No Cargo.lock found in target directory; skipping security audit"
+                    .to_string(),
+            }]);
         }
 
         let output = match self.output_unchecked() {
             Ok(out) => out,
             Err(CommandError::ProgramNotFound(_)) => {
-                return Ok(vec![Diagnostic::new(
-                    "audit::skipped",
-                    Severity::Info,
-                    "cargo-audit binary is not installed; skipping dependency security scan",
-                )]);
+                return Ok(vec![AuditDiagnostic::Skipped {
+                    reason:
+                        "cargo-audit binary is not installed; skipping dependency security scan"
+                            .to_string(),
+                }]);
             }
             Err(CommandError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(vec![Diagnostic::new(
-                    "audit::skipped",
-                    Severity::Info,
-                    "cargo-audit binary is not installed; skipping dependency security scan",
-                )]);
+                return Ok(vec![AuditDiagnostic::Skipped {
+                    reason:
+                        "cargo-audit binary is not installed; skipping dependency security scan"
+                            .to_string(),
+                }]);
             }
             Err(err) => return Err(command_error_to_io(err)),
         };
@@ -92,16 +143,12 @@ impl CargoAuditCommand {
                 }
             }
 
-            let error_msg = if !stderr.trim().is_empty() {
+            let details = if !stderr.trim().is_empty() {
                 stderr.trim().to_string()
             } else {
                 "cargo audit execution failed".to_string()
             };
-            return Ok(vec![Diagnostic::new(
-                "audit::error",
-                Severity::Warning,
-                error_msg,
-            )]);
+            return Ok(vec![AuditDiagnostic::ExecutionFailure { details }]);
         }
 
         Ok(parse_audit_json(&stdout, &lock_file))
@@ -159,73 +206,70 @@ struct AuditWarningItem {
 }
 
 /// Parses the JSON output of `cargo audit` into diagnostics.
-pub fn parse_audit_json(json_str: &str, lock_file: &Path) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
+pub(crate) fn parse_audit_json(json_str: &str, lock_file: &Path) -> Vec<AuditDiagnostic> {
     let trimmed = json_str.trim();
-
     if trimmed.is_empty() {
-        return diagnostics;
+        return Vec::new();
     }
 
     let Ok(audit) = serde_json::from_str::<AuditOutput>(trimmed) else {
-        return diagnostics;
+        return Vec::new();
     };
 
+    let mut diagnostics = Vec::new();
     let span = Span::new(lock_file.to_path_buf(), 1, 1, 1, 1);
 
     for vuln in audit.vulnerabilities.list {
-        let title = &vuln.advisory.title;
-        let id = &vuln.advisory.id;
-        let pkg = format!("{}@{}", vuln.package.name, vuln.package.version);
-        let msg = format!("Security vulnerability in {pkg}: {title} ({id})");
+        let package = format!("{}@{}", vuln.package.name, vuln.package.version);
+        let id = vuln.advisory.id;
+        let url = vuln
+            .advisory
+            .url
+            .unwrap_or_else(|| format!("https://rustsec.org/advisories/{id}"));
 
-        let fix = if let Some(versions) = &vuln.versions {
-            if !versions.patched.is_empty() {
-                format!(
-                    "Upgrade '{}' to {}",
-                    vuln.package.name,
-                    versions.patched.join(", ")
-                )
-            } else {
-                format!(
-                    "Consult advisory at {}",
-                    vuln.advisory.url.as_deref().unwrap_or(id)
-                )
-            }
-        } else {
+        let fix = if let Some(versions) = &vuln.versions
+            && !versions.patched.is_empty()
+        {
             format!(
-                "Consult advisory at {}",
-                vuln.advisory.url.as_deref().unwrap_or(id)
+                "Upgrade '{}' to {}",
+                vuln.package.name,
+                versions.patched.join(", ")
             )
+        } else {
+            format!("Consult advisory at {url}")
         };
 
-        diagnostics.push(
-            Diagnostic::new("audit::vulnerability", Severity::Error, msg)
-                .with_span(span.clone())
-                .with_suggested_fix(fix),
-        );
+        diagnostics.push(AuditDiagnostic::Vulnerability {
+            package,
+            id,
+            title: vuln.advisory.title,
+            url,
+            fix,
+            span: span.clone(),
+        });
     }
 
     for (kind, warnings) in audit.warnings {
         for warn in warnings {
-            let pkg_name = warn.package.as_ref().map_or_else(
+            let package = warn.package.map_or_else(
                 || "dependency".to_string(),
                 |p| format!("{}@{}", p.name, p.version),
             );
+            let (id, title) = match warn.advisory {
+                Some(advisory) => (advisory.id, advisory.title),
+                None => (
+                    "notice".to_string(),
+                    "dependency advisory notice".to_string(),
+                ),
+            };
 
-            let adv_id = warn.advisory.as_ref().map_or("notice", |a| a.id.as_str());
-
-            let title = warn
-                .advisory
-                .as_ref()
-                .map_or("dependency advisory notice", |a| a.title.as_str());
-
-            let msg = format!("Security warning [{kind}] for {pkg_name}: {title} ({adv_id})");
-
-            diagnostics.push(
-                Diagnostic::new(format!("audit::{kind}"), Severity::Warning, msg)
-                    .with_span(span.clone()),
-            );
+            diagnostics.push(AuditDiagnostic::AdvisoryWarning {
+                kind: kind.clone(),
+                package,
+                id,
+                title,
+                span: span.clone(),
+            });
         }
     }
 
@@ -235,6 +279,7 @@ pub fn parse_audit_json(json_str: &str, lock_file: &Path) -> Vec<Diagnostic> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::{Diagnostic, Severity};
     use googletest::prelude::*;
 
     #[googletest::test]
@@ -290,20 +335,27 @@ mod tests {
         assert_that!(diags.len(), eq(1));
 
         let diag = diags.first().ok_or("expected diagnostic")?;
-        assert_that!(&diag.rule, eq("audit::vulnerability"));
-        assert_that!(diag.severity, eq(Severity::Error));
         assert_that!(
-            &diag.message,
+            diag.code().map(|c| c.to_string()),
+            some(eq("audit::vulnerability"))
+        );
+        assert_that!(diag.severity(), some(eq(Severity::Error)));
+        assert_that!(
+            diag.to_string(),
             contains_substring(
                 "Security vulnerability in time@0.1.43: Potential segfault in time::parse (RUSTSEC-2020-0071)"
             )
         );
         assert_that!(
-            diag.suggested_fix.as_deref(),
-            eq(Some("Upgrade 'time' to >=0.2.23"))
+            diag.help().map(|h| h.to_string()),
+            some(eq("Upgrade 'time' to >=0.2.23"))
+        );
+        assert_that!(
+            diag.url().map(|u| u.to_string()),
+            some(eq("https://rustsec.org/advisories/RUSTSEC-2020-0071"))
         );
 
-        let span = diag.span.as_ref().ok_or("expected span")?;
+        let span = diag.span().ok_or("expected span")?;
         assert_that!(span.file, eq(&PathBuf::from("Cargo.lock")));
         Ok(())
     }
@@ -331,10 +383,13 @@ mod tests {
         assert_that!(diags.len(), eq(1));
 
         let diag = diags.first().ok_or("expected diagnostic")?;
-        assert_that!(&diag.rule, eq("audit::unmaintained"));
-        assert_that!(diag.severity, eq(Severity::Warning));
         assert_that!(
-            &diag.message,
+            diag.code().map(|c| c.to_string()),
+            some(eq("audit::warning"))
+        );
+        assert_that!(diag.severity(), some(eq(Severity::Warning)));
+        assert_that!(
+            diag.to_string(),
             contains_substring(
                 "Security warning [unmaintained] for net2@0.2.37: net2 is unmaintained (RUSTSEC-2020-0016)"
             )

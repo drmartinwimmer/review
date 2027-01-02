@@ -1,7 +1,6 @@
 use crate::tools::{
     ApiError, ApiRunner, AuditRunner, ClippyRunner, FmtRunner, JjError, JjVcs, JsonRunner,
-    MarkdownRunner, PuristRunner, TomlRunner, aggregate_diagnostics,
-    filter_diagnostics_by_changed_files,
+    MarkdownRunner, PuristRunner, TomlRunner, filter_diagnostics_by_changed_files,
 };
 use clap::Args;
 use purist::{DiagnosticReport, OutputFormat, render_report};
@@ -188,139 +187,9 @@ impl CheckCommand {
         self
     }
 
-    /// Sets the failure threshold.
-    pub fn with_fail_on(mut self, fail_on: FailOn) -> Self {
-        self.fail_on = fail_on;
-        self
-    }
-
-    /// Sets changed-only filtering.
-    pub fn with_changed_only(mut self, changed_only: bool) -> Self {
-        self.changed_only = changed_only;
-        self
-    }
-
-    /// Enables or disables cargo fmt checks.
-    pub fn with_fmt(mut self, enabled: bool) -> Self {
-        self.fmt = enabled;
-        self
-    }
-
-    /// Enables or disables cargo clippy checks.
-    pub fn with_clippy(mut self, enabled: bool) -> Self {
-        self.clippy = enabled;
-        self
-    }
-
-    /// Enables or disables purist AST linter checks.
-    pub fn with_purist(mut self, enabled: bool) -> Self {
-        self.purist = enabled;
-        self
-    }
-
-    /// Backwards compatibility alias for `with_purist`.
-    pub fn with_opinionated(self, enabled: bool) -> Self {
-        self.with_purist(enabled)
-    }
-
-    /// Enables or disables cargo audit dependency security scan.
-    pub fn with_audit(mut self, enabled: bool) -> Self {
-        self.audit = enabled;
-        self
-    }
-
-    /// Enables or disables markdown format/lint checks.
-    pub fn with_markdown(mut self, enabled: bool) -> Self {
-        self.markdown = enabled;
-        self
-    }
-
-    /// Enables or disables TOML format/lint checks.
-    pub fn with_toml(mut self, enabled: bool) -> Self {
-        self.toml = enabled;
-        self
-    }
-
-    /// Enables or disables JSON format/lint checks.
-    pub fn with_json(mut self, enabled: bool) -> Self {
-        self.json = enabled;
-        self
-    }
-
-    /// Enables or disables API manifest drift checks.
-    pub fn with_api(mut self, enabled: bool) -> Self {
-        self.api = enabled;
-        self
-    }
-
-    /// Returns the target path, if specified.
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
-
     /// Returns the configured output format, if specified.
     pub fn format(&self) -> Option<OutputFormat> {
         self.format
-    }
-
-    /// Returns the failure threshold.
-    pub fn fail_on(&self) -> FailOn {
-        self.fail_on
-    }
-
-    /// Returns whether changed-only filtering is requested.
-    pub fn is_changed_only(&self) -> bool {
-        self.changed_only
-    }
-
-    /// Returns whether cargo fmt is enabled.
-    pub fn is_fmt_enabled(&self) -> bool {
-        self.fmt
-    }
-
-    /// Returns whether cargo clippy is enabled.
-    pub fn is_clippy_enabled(&self) -> bool {
-        self.clippy
-    }
-
-    /// Returns whether purist AST linter is enabled.
-    pub fn is_purist_enabled(&self) -> bool {
-        self.purist
-    }
-
-    /// Backwards compatibility alias for `is_purist_enabled`.
-    pub fn is_opinionated_enabled(&self) -> bool {
-        self.purist
-    }
-
-    /// Returns whether cargo audit is enabled.
-    pub fn is_audit_enabled(&self) -> bool {
-        self.audit
-    }
-
-    /// Returns whether markdown checks are enabled.
-    pub fn is_markdown_enabled(&self) -> bool {
-        self.markdown
-    }
-
-    /// Returns whether TOML checks are enabled.
-    pub fn is_toml_enabled(&self) -> bool {
-        self.toml
-    }
-
-    /// Returns whether JSON checks are enabled.
-    pub fn is_json_enabled(&self) -> bool {
-        self.json
-    }
-
-    /// Returns whether API manifest drift checks are enabled.
-    pub fn is_api_enabled(&self) -> bool {
-        self.api
-    }
-
-    /// Returns whether logging output is suppressed.
-    pub fn is_quiet(&self) -> bool {
-        self.quiet
     }
 
     /// Executes all configured checking tools and returns the aggregated diagnostic report.
@@ -331,73 +200,40 @@ impl CheckCommand {
             return Err(CheckError::PathNotFound(target_dir.to_path_buf()));
         }
 
-        let fmt_diags = if !self.fmt {
-            Vec::new()
-        } else {
-            let runner = FmtRunner::new(target_dir);
-            runner.run()?
-        };
+        let mut all_diags = Vec::new();
 
-        let clippy_diags = if !self.clippy {
-            Vec::new()
-        } else {
-            let runner = ClippyRunner::new(target_dir);
-            runner.run()?
-        };
+        if self.fmt {
+            all_diags.extend(FmtRunner::new(target_dir).run()?);
+        }
 
-        let purist_report = if !self.purist {
-            DiagnosticReport::default()
-        } else {
-            let runner = PuristRunner::new(target_dir);
-            runner.run()?
-        };
+        if self.clippy {
+            all_diags.extend(ClippyRunner::new(target_dir).run()?);
+        }
 
-        let audit_diags = if !self.audit {
-            Vec::new()
-        } else {
-            let runner = AuditRunner::new(target_dir);
-            runner.run()?
-        };
+        if self.purist {
+            all_diags.extend(PuristRunner::new(target_dir).run()?.diagnostics);
+        }
 
-        let markdown_diags = if !self.markdown {
-            Vec::new()
-        } else {
-            let runner = MarkdownRunner::new(target_dir);
-            runner.run()?
-        };
+        if self.audit {
+            all_diags.extend(AuditRunner::new(target_dir).run()?);
+        }
 
-        let toml_diags = if !self.toml {
-            Vec::new()
-        } else {
-            let runner = TomlRunner::new(target_dir);
-            runner.run()?
-        };
+        if self.markdown {
+            all_diags.extend(MarkdownRunner::new(target_dir).run()?);
+        }
 
-        let json_diags = if !self.json {
-            Vec::new()
-        } else {
-            let runner = JsonRunner::new(target_dir);
-            runner.run()?
-        };
+        if self.toml {
+            all_diags.extend(TomlRunner::new(target_dir).run()?);
+        }
 
-        let api_diags = if !self.api {
-            Vec::new()
-        } else {
-            let runner = ApiRunner::new(target_dir);
-            runner.run()?
-        };
+        if self.json {
+            all_diags.extend(JsonRunner::new(target_dir).run()?);
+        }
 
-        let mut all_diags = aggregate_diagnostics(
-            fmt_diags,
-            clippy_diags,
-            purist_report,
-            audit_diags,
-            markdown_diags,
-            toml_diags,
-            json_diags,
-        )
-        .diagnostics;
-        all_diags.extend(api_diags);
+        if self.api {
+            all_diags.extend(ApiRunner::new(target_dir).run()?);
+        }
+
         let aggregated = DiagnosticReport::new(all_diags);
 
         if self.changed_only {
@@ -441,38 +277,74 @@ impl CheckCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use googletest::prelude::*;
     use std::fs;
 
+    #[derive(Parser, Debug)]
+    struct TestCli {
+        #[command(flatten)]
+        cmd: CheckCommand,
+    }
+
+    fn disabled_cmd(path: PathBuf) -> CheckCommand {
+        CheckCommand {
+            path: Some(path),
+            quiet: true,
+            fmt: false,
+            clippy: false,
+            purist: false,
+            audit: false,
+            markdown: false,
+            toml: false,
+            json: false,
+            api: false,
+            ..Default::default()
+        }
+    }
+
     #[googletest::test]
     fn parse_check_command_with_flags_populates_fields() -> Result<(), Box<dyn std::error::Error>> {
-        let cmd = CheckCommand::new(Some(PathBuf::from("crates/check")), false)
-            .with_format(OutputFormat::Json)
-            .with_fail_on(FailOn::Errors)
-            .with_changed_only(true)
-            .with_fmt(false)
-            .with_clippy(false)
-            .with_purist(false)
-            .with_audit(false)
-            .with_markdown(false)
-            .with_toml(false)
-            .with_json(false)
-            .with_api(false);
+        let cli = TestCli::try_parse_from([
+            "check",
+            "--path",
+            "crates/check",
+            "--format",
+            "json",
+            "--fail-on",
+            "errors",
+            "--changed-only",
+            "--fmt=false",
+            "--clippy=false",
+            "--purist=false",
+            "--audit=false",
+            "--markdown=false",
+            "--toml=false",
+            "--json=false",
+            "--api=false",
+            "--quiet",
+        ])?;
 
-        assert_that!(cmd.path(), eq(Some(Path::new("crates/check"))));
-        assert_that!(cmd.format(), eq(Some(OutputFormat::Json)));
-        assert_that!(cmd.fail_on(), eq(FailOn::Errors));
-        assert_that!(cmd.is_changed_only(), is_true());
-        assert_that!(cmd.is_fmt_enabled(), is_false());
-        assert_that!(cmd.is_clippy_enabled(), is_false());
-        assert_that!(cmd.is_purist_enabled(), is_false());
-        assert_that!(cmd.is_opinionated_enabled(), is_false());
-        assert_that!(cmd.is_audit_enabled(), is_false());
-        assert_that!(cmd.is_markdown_enabled(), is_false());
-        assert_that!(cmd.is_toml_enabled(), is_false());
-        assert_that!(cmd.is_json_enabled(), is_false());
-        assert_that!(cmd.is_api_enabled(), is_false());
-        assert_that!(cmd.is_quiet(), is_false());
+        assert_that!(cli.cmd.path.as_deref(), eq(Some(Path::new("crates/check"))));
+        assert_that!(cli.cmd.format(), eq(Some(OutputFormat::Json)));
+        assert_that!(cli.cmd.fail_on, eq(FailOn::Errors));
+        assert_that!(cli.cmd.changed_only, is_true());
+        assert_that!(cli.cmd.fmt, is_false());
+        assert_that!(cli.cmd.clippy, is_false());
+        assert_that!(cli.cmd.purist, is_false());
+        assert_that!(cli.cmd.audit, is_false());
+        assert_that!(cli.cmd.markdown, is_false());
+        assert_that!(cli.cmd.toml, is_false());
+        assert_that!(cli.cmd.json, is_false());
+        assert_that!(cli.cmd.api, is_false());
+        assert_that!(cli.cmd.quiet, is_true());
+        Ok(())
+    }
+
+    #[googletest::test]
+    fn parse_check_command_supports_opinionated_alias() -> Result<(), Box<dyn std::error::Error>> {
+        let cli = TestCli::try_parse_from(["check", "--opinionated=false"])?;
+        assert_that!(cli.cmd.purist, is_false());
         Ok(())
     }
 
@@ -494,18 +366,7 @@ mod tests {
     fn execute_with_all_checks_skipped_returns_empty_report()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
-
-        let cmd = CheckCommand::new(Some(temp_dir.path().to_path_buf()), true)
-            .with_fmt(false)
-            .with_clippy(false)
-            .with_purist(false)
-            .with_audit(false)
-            .with_markdown(false)
-            .with_toml(false)
-            .with_json(false)
-            .with_api(false);
-
-        let report = cmd.execute()?;
+        let report = disabled_cmd(temp_dir.path().to_path_buf()).execute()?;
         assert_that!(report.is_empty(), is_true());
         Ok(())
     }
@@ -513,18 +374,10 @@ mod tests {
     #[googletest::test]
     fn run_with_skipped_checks_succeeds() -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
-
-        let cmd = CheckCommand::new(Some(temp_dir.path().to_path_buf()), true)
-            .with_fmt(false)
-            .with_clippy(false)
-            .with_purist(false)
-            .with_audit(false)
-            .with_markdown(false)
-            .with_toml(false)
-            .with_json(false)
-            .with_api(false);
-
-        assert_that!(cmd.run(), ok(anything()));
+        assert_that!(
+            disabled_cmd(temp_dir.path().to_path_buf()).run(),
+            ok(anything())
+        );
         Ok(())
     }
 
@@ -543,15 +396,9 @@ mod tests {
             "pub fn fail() -> Result<(), String> { Err(\"bad\".to_string()) }\n",
         )?;
 
-        let cmd = CheckCommand::new(Some(temp_dir.path().to_path_buf()), true)
-            .with_fmt(false)
-            .with_clippy(false)
-            .with_audit(false)
-            .with_markdown(false)
-            .with_toml(false)
-            .with_json(false)
-            .with_api(false)
-            .with_fail_on(FailOn::Warnings);
+        let mut cmd = disabled_cmd(temp_dir.path().to_path_buf());
+        cmd.purist = true;
+        cmd.fail_on = FailOn::Warnings;
 
         match cmd.run() {
             Err(CheckError::ViolationsFound { count }) => {
@@ -577,15 +424,9 @@ mod tests {
             "pub fn fail() -> Result<(), String> { Err(\"bad\".to_string()) }\n",
         )?;
 
-        let cmd = CheckCommand::new(Some(temp_dir.path().to_path_buf()), true)
-            .with_fmt(false)
-            .with_clippy(false)
-            .with_audit(false)
-            .with_markdown(false)
-            .with_toml(false)
-            .with_json(false)
-            .with_api(false)
-            .with_fail_on(FailOn::Errors);
+        let mut cmd = disabled_cmd(temp_dir.path().to_path_buf());
+        cmd.purist = true;
+        cmd.fail_on = FailOn::Errors;
 
         assert_that!(cmd.run(), ok(anything()));
         Ok(())

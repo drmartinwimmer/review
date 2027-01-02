@@ -41,17 +41,22 @@ mod tests {
     #[googletest::test]
     fn run_cli_clean_target_returns_success() -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempdir()?;
+        let path_str = temp_dir.path().display().to_string();
 
-        let cmd = CheckCommand::new(Some(temp_dir.path().to_path_buf()), true)
-            .with_fmt(false)
-            .with_clippy(false)
-            .with_purist(false)
-            .with_audit(false)
-            .with_markdown(false)
-            .with_toml(false)
-            .with_json(false);
-
-        let cli = Cli { cmd };
+        let cli = Cli::try_parse_from([
+            "check",
+            "--path",
+            &path_str,
+            "--fmt=false",
+            "--clippy=false",
+            "--purist=false",
+            "--audit=false",
+            "--markdown=false",
+            "--toml=false",
+            "--json=false",
+            "--api=false",
+            "--quiet",
+        ])?;
         assert_that!(cli.run(), eq(ExitCode::SUCCESS));
         Ok(())
     }

@@ -1,125 +1,82 @@
-use super::file_utils::{find_files_with_extensions, is_tool_available, normalize_path};
+use super::file_utils::{find_files_with_extensions, normalize_path};
+use super::prettier::{PrettierCommand, PrettierFinding};
 use purist::{Diagnostic, Severity, Span};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// Runner for JSON checks and formatters (Prettier or in-process serde_json).
-pub struct JsonRunner {
+/// Parameterized checker for JSON files using `prettier` or in-process `serde_json` validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JsonCheck {
     target_path: PathBuf,
 }
 
-impl JsonRunner {
-    /// Creates a new `JsonRunner` targeting the specified directory or file.
-    pub fn new(target_path: impl Into<PathBuf>) -> Self {
+impl JsonCheck {
+    /// Creates a new `JsonCheck` targeting the specified directory or file.
+    pub(crate) fn new(target_path: impl Into<PathBuf>) -> Self {
         Self {
             target_path: target_path.into(),
         }
     }
 
     /// Executes JSON checks using `prettier` if available, or in-process syntax validation.
-    pub fn run(&self) -> Result<Vec<Diagnostic>, std::io::Error> {
+    pub(crate) fn run(self) -> io::Result<Vec<Diagnostic>> {
         let files = find_files_with_extensions(&self.target_path, &["json"]);
         if files.is_empty() {
             return Ok(Vec::new());
         }
 
-        if is_tool_available("prettier") {
-            self.run_prettier(&files)
+        if PrettierCommand::is_available() {
+            let findings = PrettierCommand::check(files).run(&self.target_path)?;
+            Ok(findings.into_iter().map(from_prettier_finding).collect())
         } else {
-            self.run_in_process_syntax_check(&files)
+            Ok(check_syntax_in_process(&files, &self.target_path))
         }
-    }
-
-    fn run_prettier(&self, files: &[PathBuf]) -> Result<Vec<Diagnostic>, std::io::Error> {
-        let mut cmd = Command::new("prettier");
-        cmd.arg("--check");
-        for file in files {
-            cmd.arg(file);
-        }
-
-        let output = cmd.output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let combined = format!("{stdout}\n{stderr}");
-
-        Ok(parse_prettier_json_output(&combined, &self.target_path))
-    }
-
-    fn run_in_process_syntax_check(
-        &self,
-        files: &[PathBuf],
-    ) -> Result<Vec<Diagnostic>, std::io::Error> {
-        let mut diagnostics = Vec::new();
-
-        for file in files {
-            let Ok(content) = fs::read_to_string(file) else {
-                continue;
-            };
-
-            if let Err(err) = serde_json::from_str::<serde_json::Value>(&content) {
-                let line = err.line();
-                let col = err.column();
-                let normalized = normalize_path(file, &self.target_path);
-                let span = Span::new(normalized, line, col, line, col);
-                diagnostics.push(
-                    Diagnostic::new(
-                        "json::syntax",
-                        Severity::Error,
-                        format!("JSON syntax error in '{}': {err}", file.display()),
-                    )
-                    .with_span(span),
-                );
-            }
-        }
-
-        Ok(diagnostics)
     }
 }
 
-/// Parses the output of `prettier --check` on JSON files.
-pub fn parse_prettier_json_output(output: &str, base_dir: &Path) -> Vec<Diagnostic> {
+fn from_prettier_finding(finding: PrettierFinding) -> Diagnostic {
+    match finding {
+        PrettierFinding::Formatting(span) => {
+            let display = span.file.display().to_string();
+            Diagnostic::new(
+                "fmt::json",
+                Severity::Warning,
+                format!("JSON formatting in '{display}' does not conform to prettier standards"),
+            )
+            .with_span(span)
+            .with_suggested_fix(format!("Run 'prettier --write {display}' to format"))
+        }
+        PrettierFinding::SyntaxError { details, span } => {
+            let display = span.file.display().to_string();
+            Diagnostic::new(
+                "json::syntax",
+                Severity::Error,
+                format!("Syntax error in '{display}': {details}"),
+            )
+            .with_span(span)
+        }
+    }
+}
+
+fn check_syntax_in_process(files: &[PathBuf], base_dir: &Path) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
 
-    for line in output.lines() {
-        let trimmed = line.trim();
+    for file in files {
+        let Ok(content) = fs::read_to_string(file) else {
+            continue;
+        };
 
-        if let Some((_, rest)) = trimmed.split_once("[warn] ") {
-            if rest.starts_with("Code style issues found") {
-                continue;
-            }
-            let file_str = rest.trim();
-            if file_str.is_empty() {
-                continue;
-            }
-
-            let path = PathBuf::from(file_str);
-            let normalized = normalize_path(&path, base_dir);
-            let span = Span::new(normalized, 1, 1, 1, 1);
-            diagnostics.push(
-                Diagnostic::new(
-                    "fmt::json",
-                    Severity::Warning,
-                    format!(
-                        "JSON formatting in '{}' does not conform to prettier standards",
-                        file_str
-                    ),
-                )
-                .with_span(span)
-                .with_suggested_fix(format!("Run 'prettier --write {file_str}' to format")),
-            );
-        } else if let Some((_, rest)) = trimmed.split_once("[error] ")
-            && let Some((file_part, err_msg)) = rest.split_once(':')
-        {
-            let file_str = file_part.trim();
-            let path = PathBuf::from(file_str);
-            let normalized = normalize_path(&path, base_dir);
-            let span = Span::new(normalized, 1, 1, 1, 1);
+        if let Err(err) = serde_json::from_str::<serde_json::Value>(&content) {
+            let line = err.line();
+            let col = err.column();
+            let normalized = normalize_path(file, base_dir);
+            let span = Span::new(normalized, line, col, line, col);
             diagnostics.push(
                 Diagnostic::new(
                     "json::syntax",
                     Severity::Error,
-                    format!("Syntax error in '{file_str}': {}", err_msg.trim()),
+                    format!("JSON syntax error in '{}': {err}", file.display()),
                 )
                 .with_span(span),
             );
@@ -132,20 +89,20 @@ pub fn parse_prettier_json_output(output: &str, base_dir: &Path) -> Vec<Diagnost
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::prettier::parse_prettier_output;
     use googletest::prelude::*;
     use tempfile::tempdir;
 
     #[googletest::test]
-    fn parse_prettier_json_output_parses_warnings_and_syntax_errors()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn map_prettier_findings_creates_json_diagnostics() -> Result<(), Box<dyn std::error::Error>> {
         let sample = "\
-Checking formatting...
 [warn] package.json
-[warn] Code style issues found in 1 file. Run Prettier with --write to fix.
 [error] bad.json: SyntaxError: Unexpected token
 ";
-        let base = Path::new(".");
-        let diags = parse_prettier_json_output(sample, base);
+        let diags: Vec<Diagnostic> = parse_prettier_output(sample, Path::new("."))
+            .into_iter()
+            .map(from_prettier_finding)
+            .collect();
         expect_that!(diags.len(), eq(2));
         let d0 = diags.first().ok_or("missing diag 0")?;
         expect_that!(&d0.rule, eq("fmt::json"));
@@ -163,12 +120,11 @@ Checking formatting...
         fs::write(temp_dir.path().join("valid.json"), "{\"name\": \"test\"}")?;
         fs::write(temp_dir.path().join("invalid.json"), "{ invalid: json }")?;
 
-        let runner = JsonRunner::new(temp_dir.path());
         let files = vec![
             temp_dir.path().join("valid.json"),
             temp_dir.path().join("invalid.json"),
         ];
-        let diags = runner.run_in_process_syntax_check(&files)?;
+        let diags = check_syntax_in_process(&files, temp_dir.path());
 
         expect_that!(diags.len(), eq(1));
         let d0 = diags.first().ok_or("missing diag 0")?;

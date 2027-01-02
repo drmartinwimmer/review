@@ -1,33 +1,56 @@
+use super::file_utils::command_error_to_io;
+use clapback::{Command, CommandError, CommandExt as _};
 use purist::{Diagnostic, Severity, Span};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// Runner for `cargo audit --json`.
-pub struct AuditRunner {
-    target_path: PathBuf,
+/// Declarative `cargo audit --json` command built with `clapback`.
+#[derive(Command, Debug, Clone, PartialEq, Eq)]
+#[command(program = "cargo", arg = "audit")]
+pub(crate) struct CargoAuditCommand {
+    #[arg(long)]
+    json: bool,
+    #[arg(long = "no-fetch")]
+    offline: bool,
+    #[command(current_dir)]
+    current_dir: Option<PathBuf>,
 }
 
-impl AuditRunner {
-    /// Creates a new `AuditRunner` targeting the specified directory or workspace.
-    pub fn new(target_path: impl Into<PathBuf>) -> Self {
+impl CargoAuditCommand {
+    /// Creates a `cargo audit --json` command targeting the given crate or workspace path.
+    pub(crate) fn new(target_path: impl AsRef<Path>) -> Self {
+        let target = target_path.as_ref();
+        let dir = if target.is_file() {
+            target.parent().unwrap_or_else(|| Path::new("."))
+        } else {
+            target
+        };
+
         Self {
-            target_path: target_path.into(),
+            json: true,
+            offline: false,
+            current_dir: Some(dir.to_path_buf()),
         }
     }
 
-    /// Executes `cargo audit` and parses advisories into diagnostics.
-    pub fn run(&self) -> Result<Vec<Diagnostic>, std::io::Error> {
-        let lock_file = if self.target_path.is_file() {
-            self.target_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("Cargo.lock")
-        } else {
-            self.target_path.join("Cargo.lock")
-        };
+    /// Configures whether `--no-fetch` is passed to `cargo audit`.
+    pub(crate) fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
 
+    fn lock_file(&self) -> PathBuf {
+        self.current_dir
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."))
+            .join("Cargo.lock")
+    }
+
+    /// Executes `cargo audit --json` (retrying offline with `--no-fetch` on empty failures).
+    pub(crate) fn run(self) -> io::Result<Vec<Diagnostic>> {
+        let lock_file = self.lock_file();
         if !lock_file.exists() {
             return Ok(vec![Diagnostic::new(
                 "audit::skipped",
@@ -36,26 +59,34 @@ impl AuditRunner {
             )]);
         }
 
-        // Try standard invocation first (with fetching enabled)
-        let output = match self.invoke_audit(true) {
+        let output = match self.output_unchecked() {
             Ok(out) => out,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(CommandError::ProgramNotFound(_)) => {
                 return Ok(vec![Diagnostic::new(
                     "audit::skipped",
                     Severity::Info,
                     "cargo-audit binary is not installed; skipping dependency security scan",
                 )]);
             }
-            Err(err) => return Err(err),
+            Err(CommandError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(vec![Diagnostic::new(
+                    "audit::skipped",
+                    Severity::Info,
+                    "cargo-audit binary is not installed; skipping dependency security scan",
+                )]);
+            }
+            Err(err) => return Err(command_error_to_io(err)),
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = output.stdout_lossy();
+        let stderr = output.stderr_lossy();
 
-        // If fetch/lock failed, retry offline without fetching (--no-fetch)
+        // If fetch/lock failed, retry offline without fetching (--no-fetch).
         if !output.status.success() && stdout.trim().is_empty() {
-            if let Ok(retry_output) = self.invoke_audit(false) {
-                let retry_stdout = String::from_utf8_lossy(&retry_output.stdout);
+            if !self.offline
+                && let Ok(retry_output) = self.with_offline(true).output_unchecked()
+            {
+                let retry_stdout = retry_output.stdout_lossy();
                 if !retry_stdout.trim().is_empty() {
                     return Ok(parse_audit_json(&retry_stdout, &lock_file));
                 }
@@ -74,23 +105,6 @@ impl AuditRunner {
         }
 
         Ok(parse_audit_json(&stdout, &lock_file))
-    }
-
-    fn invoke_audit(&self, fetch: bool) -> Result<std::process::Output, std::io::Error> {
-        let mut cmd = Command::new("cargo");
-        cmd.arg("audit").arg("--json");
-
-        if !fetch {
-            cmd.arg("--no-fetch");
-        }
-
-        if self.target_path.is_dir() {
-            cmd.current_dir(&self.target_path);
-        } else if let Some(parent) = self.target_path.parent() {
-            cmd.current_dir(parent);
-        }
-
-        cmd.output()
     }
 }
 
@@ -222,6 +236,16 @@ pub fn parse_audit_json(json_str: &str, lock_file: &Path) -> Vec<Diagnostic> {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+
+    #[googletest::test]
+    fn cargo_audit_command_builds_expected_display_and_offline_flag() {
+        let online = CargoAuditCommand::new("/workspace");
+        expect_that!(online.to_string(), eq("cargo audit --json"));
+        expect_that!(online.current_dir_path(), some(eq(Path::new("/workspace"))));
+
+        let offline = online.with_offline(true);
+        expect_that!(offline.to_string(), eq("cargo audit --json --no-fetch"));
+    }
 
     #[googletest::test]
     fn parse_clean_audit_json_returns_empty_diagnostics() -> Result<(), Box<dyn std::error::Error>>

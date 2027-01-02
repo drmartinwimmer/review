@@ -1,122 +1,100 @@
-use super::file_utils::{find_files_with_extensions, is_tool_available, normalize_path};
+use super::file_utils::{
+    VersionProbeCommand, command_error_to_io, find_files_with_extensions, normalize_path,
+};
+use super::prettier::{PrettierCommand, PrettierFinding};
+use clapback::{Command, CommandExt as _};
 use purist::{Diagnostic, Severity, Span};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// Runner for Markdown checks and formatters (Prettier / mdformat).
-pub struct MarkdownRunner {
+/// Declarative `mdformat --check` CLI command built with `clapback`.
+#[derive(Command, Debug, Clone, PartialEq, Eq)]
+#[command(program = "mdformat")]
+pub(crate) struct MdformatCommand {
+    #[arg(long)]
+    check: bool,
+    files: Vec<PathBuf>,
+}
+
+impl MdformatCommand {
+    /// Creates an `mdformat --check <files...>` command.
+    pub(crate) fn check(files: Vec<PathBuf>) -> Self {
+        Self { check: true, files }
+    }
+
+    /// Probes whether `mdformat` is available in `PATH`.
+    pub(crate) fn is_available() -> bool {
+        VersionProbeCommand::new("mdformat").run()
+    }
+
+    /// Executes `mdformat --check` and parses unformatted file diagnostics.
+    pub(crate) fn run(self, base_dir: &Path) -> io::Result<Vec<Diagnostic>> {
+        let output = self.output_unchecked().map_err(command_error_to_io)?;
+        let combined = format!("{}\n{}", output.stdout_lossy(), output.stderr_lossy());
+        Ok(parse_mdformat_output(&combined, base_dir))
+    }
+}
+
+/// Parameterized checker for Markdown files using `prettier` or `mdformat` when available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MarkdownCheck {
     target_path: PathBuf,
 }
 
-impl MarkdownRunner {
-    /// Creates a new `MarkdownRunner` targeting the specified directory or file.
-    pub fn new(target_path: impl Into<PathBuf>) -> Self {
+impl MarkdownCheck {
+    /// Creates a new `MarkdownCheck` targeting the specified directory or file.
+    pub(crate) fn new(target_path: impl Into<PathBuf>) -> Self {
         Self {
             target_path: target_path.into(),
         }
     }
 
-    /// Executes markdown checks using the first available tool (`prettier` or `mdformat`).
-    pub fn run(&self) -> Result<Vec<Diagnostic>, std::io::Error> {
+    /// Executes Markdown checks using the first available tool (`prettier` or `mdformat`).
+    pub(crate) fn run(self) -> io::Result<Vec<Diagnostic>> {
         let files = find_files_with_extensions(&self.target_path, &["md"]);
         if files.is_empty() {
             return Ok(Vec::new());
         }
 
-        if is_tool_available("prettier") {
-            self.run_prettier(&files)
-        } else if is_tool_available("mdformat") {
-            self.run_mdformat(&files)
+        if PrettierCommand::is_available() {
+            let findings = PrettierCommand::check(files).run(&self.target_path)?;
+            Ok(findings.into_iter().map(from_prettier_finding).collect())
+        } else if MdformatCommand::is_available() {
+            MdformatCommand::check(files).run(&self.target_path)
         } else {
             Ok(Vec::new())
         }
     }
-
-    fn run_prettier(&self, files: &[PathBuf]) -> Result<Vec<Diagnostic>, std::io::Error> {
-        let mut cmd = Command::new("prettier");
-        cmd.arg("--check");
-        for file in files {
-            cmd.arg(file);
-        }
-
-        let output = cmd.output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let combined = format!("{stdout}\n{stderr}");
-
-        Ok(parse_prettier_markdown_output(&combined, &self.target_path))
-    }
-
-    fn run_mdformat(&self, files: &[PathBuf]) -> Result<Vec<Diagnostic>, std::io::Error> {
-        let mut cmd = Command::new("mdformat");
-        cmd.arg("--check");
-        for file in files {
-            cmd.arg(file);
-        }
-
-        let output = cmd.output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let combined = format!("{stdout}\n{stderr}");
-
-        Ok(parse_mdformat_output(&combined, &self.target_path))
-    }
 }
 
-/// Parses the output of `prettier --check` on Markdown files.
-pub fn parse_prettier_markdown_output(output: &str, base_dir: &Path) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-
-    for line in output.lines() {
-        let trimmed = line.trim();
-
-        if let Some((_, rest)) = trimmed.split_once("[warn] ") {
-            if rest.starts_with("Code style issues found") {
-                continue;
-            }
-            let file_str = rest.trim();
-            if file_str.is_empty() {
-                continue;
-            }
-
-            let path = PathBuf::from(file_str);
-            let normalized = normalize_path(&path, base_dir);
-            let span = Span::new(normalized, 1, 1, 1, 1);
-            diagnostics.push(
-                Diagnostic::new(
-                    "fmt::markdown",
-                    Severity::Warning,
-                    format!(
-                        "Markdown formatting in '{}' does not conform to prettier standards",
-                        file_str
-                    ),
-                )
-                .with_span(span)
-                .with_suggested_fix(format!("Run 'prettier --write {file_str}' to format")),
-            );
-        } else if let Some((_, rest)) = trimmed.split_once("[error] ")
-            && let Some((file_part, err_msg)) = rest.split_once(':')
-        {
-            let file_str = file_part.trim();
-            let path = PathBuf::from(file_str);
-            let normalized = normalize_path(&path, base_dir);
-            let span = Span::new(normalized, 1, 1, 1, 1);
-            diagnostics.push(
-                Diagnostic::new(
-                    "fmt::markdown",
-                    Severity::Error,
-                    format!("Syntax error in '{file_str}': {}", err_msg.trim()),
-                )
-                .with_span(span),
-            );
+fn from_prettier_finding(finding: PrettierFinding) -> Diagnostic {
+    match finding {
+        PrettierFinding::Formatting(span) => {
+            let display = span.file.display().to_string();
+            Diagnostic::new(
+                "fmt::markdown",
+                Severity::Warning,
+                format!(
+                    "Markdown formatting in '{display}' does not conform to prettier standards"
+                ),
+            )
+            .with_span(span)
+            .with_suggested_fix(format!("Run 'prettier --write {display}' to format"))
+        }
+        PrettierFinding::SyntaxError { details, span } => {
+            let display = span.file.display().to_string();
+            Diagnostic::new(
+                "fmt::markdown",
+                Severity::Error,
+                format!("Syntax error in '{display}': {details}"),
+            )
+            .with_span(span)
         }
     }
-
-    diagnostics
 }
 
 /// Parses the output of `mdformat --check`.
-pub fn parse_mdformat_output(output: &str, base_dir: &Path) -> Vec<Diagnostic> {
+pub(crate) fn parse_mdformat_output(output: &str, base_dir: &Path) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
 
     for line in output.lines() {
@@ -125,16 +103,14 @@ pub fn parse_mdformat_output(output: &str, base_dir: &Path) -> Vec<Diagnostic> {
         if let Some(rest) = trimmed.strip_prefix("Error: File \"")
             && let Some((file_str, _)) = rest.split_once("\" is not formatted")
         {
-            let path = PathBuf::from(file_str);
-            let normalized = normalize_path(&path, base_dir);
+            let normalized = normalize_path(Path::new(file_str), base_dir);
             let span = Span::new(normalized, 1, 1, 1, 1);
             diagnostics.push(
                 Diagnostic::new(
                     "fmt::markdown",
                     Severity::Warning,
                     format!(
-                        "Markdown formatting in '{}' does not conform to mdformat standards",
-                        file_str
+                        "Markdown formatting in '{file_str}' does not conform to mdformat standards"
                     ),
                 )
                 .with_span(span)
@@ -149,39 +125,39 @@ pub fn parse_mdformat_output(output: &str, base_dir: &Path) -> Vec<Diagnostic> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::prettier::parse_prettier_output;
     use googletest::prelude::*;
 
     #[googletest::test]
-    fn parse_prettier_markdown_output_parses_warnings_and_errors()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn mdformat_command_builds_expected_display() {
+        let cmd = MdformatCommand::check(vec![PathBuf::from("README.md")]);
+        expect_that!(cmd.to_string(), eq("mdformat --check README.md"));
+    }
+
+    #[googletest::test]
+    fn map_prettier_findings_creates_markdown_diagnostics() -> Result<(), Box<dyn std::error::Error>>
+    {
         let sample = "\
-Checking formatting...
-AGENTS.md[warn] AGENTS.md
 [warn] /workspace/SPEC.md
-[warn] Code style issues found in 2 files. Run Prettier with --write to fix.
 [error] /workspace/broken.md: SyntaxError: Unexpected token
 ";
-        let base = Path::new("/workspace");
-        let diags = parse_prettier_markdown_output(sample, base);
-        expect_that!(diags.len(), eq(3));
+        let diags: Vec<Diagnostic> = parse_prettier_output(sample, Path::new("/workspace"))
+            .into_iter()
+            .map(from_prettier_finding)
+            .collect();
+        expect_that!(diags.len(), eq(2));
 
         let d0 = diags.first().ok_or("missing diag 0")?;
         expect_that!(&d0.rule, eq("fmt::markdown"));
         expect_that!(d0.severity, eq(Severity::Warning));
         let span0 = d0.span.as_ref().ok_or("missing span 0")?;
-        expect_that!(span0.file, eq(Path::new("AGENTS.md")));
+        expect_that!(span0.file, eq(Path::new("SPEC.md")));
 
         let d1 = diags.get(1).ok_or("missing diag 1")?;
         expect_that!(&d1.rule, eq("fmt::markdown"));
-        expect_that!(d1.severity, eq(Severity::Warning));
+        expect_that!(d1.severity, eq(Severity::Error));
         let span1 = d1.span.as_ref().ok_or("missing span 1")?;
-        expect_that!(span1.file, eq(Path::new("SPEC.md")));
-
-        let d2 = diags.get(2).ok_or("missing diag 2")?;
-        expect_that!(&d2.rule, eq("fmt::markdown"));
-        expect_that!(d2.severity, eq(Severity::Error));
-        let span2 = d2.span.as_ref().ok_or("missing span 2")?;
-        expect_that!(span2.file, eq(Path::new("broken.md")));
+        expect_that!(span1.file, eq(Path::new("broken.md")));
         Ok(())
     }
 
@@ -191,8 +167,7 @@ AGENTS.md[warn] AGENTS.md
 Error: File \"/workspace/README.md\" is not formatted.
 Error: File \"/workspace/AGENTS.md\" is not formatted.
 ";
-        let base = Path::new("/workspace");
-        let diags = parse_mdformat_output(sample, base);
+        let diags = parse_mdformat_output(sample, Path::new("/workspace"));
         expect_that!(diags.len(), eq(2));
 
         let d0 = diags.first().ok_or("missing diag 0")?;

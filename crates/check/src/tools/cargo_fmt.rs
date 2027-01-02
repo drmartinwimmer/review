@@ -1,44 +1,67 @@
-use super::file_utils::normalize_path;
+use super::file_utils::{command_error_to_io, normalize_path};
+use clapback::{Command, CommandExt as _};
 use purist::{Diagnostic, Severity, Span};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// Runner for `cargo fmt --check`.
-pub struct FmtRunner {
-    target_path: PathBuf,
+/// Declarative `cargo fmt --all --check` command built with `clapback`.
+#[derive(Command, Debug, Clone, PartialEq, Eq)]
+#[command(program = "cargo", arg = "fmt")]
+pub(crate) struct CargoFmtCommand {
+    #[arg(long)]
+    all: bool,
+    #[arg(long)]
+    check: bool,
+    #[arg(long)]
+    manifest_path: Option<PathBuf>,
+    #[command(current_dir)]
+    current_dir: Option<PathBuf>,
 }
 
-impl FmtRunner {
-    /// Creates a new `FmtRunner` targeting the specified directory or workspace.
-    pub fn new(target_path: impl Into<PathBuf>) -> Self {
+impl CargoFmtCommand {
+    /// Creates a `cargo fmt --all --check` command targeting the given crate or workspace path.
+    pub(crate) fn new(target_path: impl AsRef<Path>) -> Self {
+        let target = target_path.as_ref();
+        let candidate_manifest = if target.is_file() {
+            target.to_path_buf()
+        } else {
+            target.join("Cargo.toml")
+        };
+
+        let (manifest_path, current_dir) = if candidate_manifest.exists() {
+            (Some(candidate_manifest), None)
+        } else {
+            (None, Some(target.to_path_buf()))
+        };
+
         Self {
-            target_path: target_path.into(),
+            all: true,
+            check: true,
+            manifest_path,
+            current_dir,
+        }
+    }
+
+    fn base_dir(&self) -> &Path {
+        if let Some(dir) = &self.current_dir {
+            dir.as_path()
+        } else if let Some(parent) = self.manifest_path.as_deref().and_then(Path::parent)
+            && !parent.as_os_str().is_empty()
+        {
+            parent
+        } else {
+            Path::new(".")
         }
     }
 
     /// Executes `cargo fmt --check` and returns collected diagnostics.
-    pub fn run(&self) -> Result<Vec<Diagnostic>, std::io::Error> {
-        let manifest_path = if self.target_path.is_file() {
-            self.target_path.clone()
-        } else {
-            self.target_path.join("Cargo.toml")
-        };
-
-        let mut cmd = Command::new("cargo");
-        cmd.arg("fmt").arg("--all").arg("--check");
-
-        if manifest_path.exists() {
-            cmd.arg("--manifest-path").arg(&manifest_path);
-        } else {
-            cmd.current_dir(&self.target_path);
-        }
-
-        let output = cmd.output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    pub(crate) fn run(self) -> io::Result<Vec<Diagnostic>> {
+        let output = self.output_unchecked().map_err(command_error_to_io)?;
+        let stdout = output.stdout_lossy();
+        let stderr = output.stderr_lossy();
 
         let combined = format!("{stdout}\n{stderr}");
-        let mut diagnostics = parse_fmt_output(&combined, &self.target_path);
+        let mut diagnostics = parse_fmt_output(&combined, self.base_dir());
 
         if !output.status.success() && diagnostics.is_empty() {
             let error_msg = if !stderr.trim().is_empty() {
@@ -102,6 +125,33 @@ pub fn parse_fmt_output(output: &str, target_dir: &Path) -> Vec<Diagnostic> {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+
+    #[googletest::test]
+    fn cargo_fmt_command_builds_expected_display_and_cwd() {
+        let cmd = CargoFmtCommand {
+            all: true,
+            check: true,
+            manifest_path: Some(PathBuf::from("/workspace/Cargo.toml")),
+            current_dir: None,
+        };
+        expect_that!(
+            cmd.to_string(),
+            eq("cargo fmt --all --check --manifest-path /workspace/Cargo.toml")
+        );
+        expect_that!(cmd.base_dir(), eq(Path::new("/workspace")));
+
+        let fallback = CargoFmtCommand {
+            all: true,
+            check: true,
+            manifest_path: None,
+            current_dir: Some(PathBuf::from("/workspace")),
+        };
+        expect_that!(fallback.to_string(), eq("cargo fmt --all --check"));
+        expect_that!(
+            fallback.current_dir_path(),
+            some(eq(Path::new("/workspace")))
+        );
+    }
 
     #[googletest::test]
     fn parse_clean_fmt_output_returns_empty_diagnostics() -> Result<(), Box<dyn std::error::Error>>

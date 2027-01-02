@@ -1,13 +1,42 @@
+use clapback::{Command, CommandError, CommandExt as _};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// Checks if an external command is installed and executable in PATH.
-pub fn is_tool_available(cmd: &str) -> bool {
-    Command::new(cmd)
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success())
+/// Declarative `<program> --version` probe command built with `clapback`.
+#[derive(Command, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VersionProbeCommand {
+    #[command(program)]
+    program: String,
+    #[arg(long)]
+    version: bool,
+}
+
+impl VersionProbeCommand {
+    /// Creates a new version probe for the specified executable.
+    pub(crate) fn new(program: impl Into<String>) -> Self {
+        Self {
+            program: program.into(),
+            version: true,
+        }
+    }
+
+    /// Executes `<program> --version` and returns whether the tool exited successfully.
+    pub(crate) fn run(self) -> bool {
+        self.output().is_ok()
+    }
+}
+
+/// Converts a [`clapback::CommandError`] into an [`io::Error`].
+pub(crate) fn command_error_to_io(err: CommandError) -> io::Error {
+    match err {
+        CommandError::ProgramNotFound(program) => io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Executable '{program}' not found in PATH"),
+        ),
+        CommandError::Io(io_err) => io_err,
+        other => io::Error::other(other),
+    }
 }
 
 /// Normalizes a file path relative to the base target directory.
@@ -20,7 +49,7 @@ pub(crate) fn normalize_path(path: &Path, base_dir: &Path) -> PathBuf {
 }
 
 /// Recursively discovers files with matching extensions, ignoring hidden directories and build artifacts.
-pub fn find_files_with_extensions(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
+pub(crate) fn find_files_with_extensions(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
     if root.is_file() {
         if let Some(ext) = root.extension().and_then(|s| s.to_str())
             && extensions.iter().any(|e| ext.eq_ignore_ascii_case(e))
@@ -98,11 +127,13 @@ mod tests {
     }
 
     #[googletest::test]
-    fn is_tool_available_returns_false_for_nonexistent_binary() {
-        assert_that!(
-            is_tool_available("definitely_nonexistent_binary_xyz123"),
-            is_false()
+    fn version_probe_command_formats_and_detects_missing_binary() {
+        let cmd = VersionProbeCommand::new("definitely_nonexistent_binary_xyz123");
+        expect_that!(
+            cmd.to_string(),
+            eq("definitely_nonexistent_binary_xyz123 --version")
         );
+        expect_that!(cmd.run(), is_false());
     }
 
     #[googletest::test]

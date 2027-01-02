@@ -10,7 +10,7 @@ Accepted
 
 ## Decision
 
-1. **Centralized tool modules**: Isolate all `std::process::Command::new` invocations inside `crates/check/src/tools/` (`cargo_fmt`, `cargo_clippy`, `cargo_audit`, `markdown`, `toml`, `json`, `vcs_jj`, and shared helpers in `file_utils`). In-process library checks (`purist::PuristEngine` and `api_manifest::ApiManifest`) are invoked directly without subprocess wrappers.
+1. **Declarative `clapback` tool commands in `src/tools/`**: Model every external CLI invocation (`cargo fmt`, `cargo clippy`, `cargo audit`, `prettier`, `mdformat`, `taplo`, `jj`, and `--version` probes) as a parameterized `#[derive(clapback::Command)]` struct with a `run` method inside `crates/check/src/tools/`. This eliminates raw `std::process::Command::new` construction, provides first-class command composability (`wrap_with` / `wrap_if`) and shell-quoted `Display` formatting, and enables deterministic unit testing of command construction without spawning processes. In-process library checks (`purist::PuristEngine` and `api_manifest::ApiManifest`) are invoked directly.
 2. **Graceful degradation for optional tools**:
    - Probe optional binaries (`prettier`, `mdformat`, `taplo`) before invoking them.
    - Fall back to in-process syntax validation (`toml_edit` for TOML, `serde_json` for JSON) when external formatters are absent, and skip Markdown formatting cleanly when neither `prettier` nor `mdformat` is installed.

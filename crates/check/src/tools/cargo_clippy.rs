@@ -1,47 +1,72 @@
-use super::file_utils::normalize_path;
+use super::file_utils::{command_error_to_io, normalize_path};
+use clapback::{Command, CommandExt as _};
 use purist::{Diagnostic, Severity, Span};
 use serde::Deserialize;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// Runner for `cargo clippy --message-format=json`.
-pub struct ClippyRunner {
-    target_path: PathBuf,
+/// Declarative `cargo clippy` command built with `clapback`.
+#[derive(Command, Debug, Clone, PartialEq, Eq)]
+#[command(program = "cargo", arg = "clippy")]
+pub(crate) struct CargoClippyCommand {
+    #[arg(long)]
+    all_targets: bool,
+    #[arg(long)]
+    all_features: bool,
+    #[arg(long, require_equals = true)]
+    message_format: Option<String>,
+    #[arg(long)]
+    manifest_path: Option<PathBuf>,
+    #[command(current_dir)]
+    current_dir: Option<PathBuf>,
 }
 
-impl ClippyRunner {
-    /// Creates a new `ClippyRunner` targeting the specified directory or workspace.
-    pub fn new(target_path: impl Into<PathBuf>) -> Self {
+impl CargoClippyCommand {
+    /// Creates a `cargo clippy --all-targets --all-features --message-format=json` command.
+    pub(crate) fn new(target_path: impl AsRef<Path>) -> Self {
+        let target = target_path.as_ref();
+        let candidate_manifest = if target.is_file() {
+            target.to_path_buf()
+        } else {
+            target.join("Cargo.toml")
+        };
+
+        let (manifest_path, current_dir) = if candidate_manifest.exists() {
+            (Some(candidate_manifest), None)
+        } else {
+            (None, Some(target.to_path_buf()))
+        };
+
         Self {
-            target_path: target_path.into(),
+            all_targets: true,
+            all_features: true,
+            message_format: Some("json".to_string()),
+            manifest_path,
+            current_dir,
+        }
+    }
+
+    fn base_dir(&self) -> &Path {
+        if let Some(dir) = &self.current_dir {
+            dir.as_path()
+        } else if let Some(parent) = self.manifest_path.as_deref().and_then(Path::parent)
+            && !parent.as_os_str().is_empty()
+        {
+            parent
+        } else {
+            Path::new(".")
         }
     }
 
     /// Executes `cargo clippy` and parses compiler messages into diagnostics.
-    pub fn run(&self) -> Result<Vec<Diagnostic>, std::io::Error> {
-        let manifest_path = if self.target_path.is_file() {
-            self.target_path.clone()
-        } else {
-            self.target_path.join("Cargo.toml")
-        };
+    pub(crate) fn run(self) -> io::Result<Vec<Diagnostic>> {
+        let output = self.output_unchecked().map_err(command_error_to_io)?;
+        let stdout = output.stdout_lossy();
+        let stderr = output.stderr_lossy();
+        let base_dir = self.base_dir();
 
-        let mut cmd = Command::new("cargo");
-        cmd.arg("clippy")
-            .arg("--all-targets")
-            .arg("--all-features")
-            .arg("--message-format=json");
-
-        if manifest_path.exists() {
-            cmd.arg("--manifest-path").arg(&manifest_path);
-        } else {
-            cmd.current_dir(&self.target_path);
-        }
-
-        let output = cmd.output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let mut diagnostics = parse_cargo_lint_stderr(&stderr, &self.target_path);
-        diagnostics.extend(parse_clippy_json_stream(&stdout, &self.target_path));
+        let mut diagnostics = parse_cargo_lint_stderr(&stderr, base_dir);
+        diagnostics.extend(parse_clippy_json_stream(&stdout, base_dir));
 
         if !output.status.success() && diagnostics.is_empty() {
             let error_msg = if !stderr.trim().is_empty() {
@@ -309,6 +334,24 @@ pub(crate) fn parse_cargo_lint_stderr(stderr: &str, target_dir: &Path) -> Vec<Di
 mod tests {
     use super::*;
     use googletest::prelude::*;
+
+    #[googletest::test]
+    fn cargo_clippy_command_builds_expected_display_and_cwd() {
+        let cmd = CargoClippyCommand {
+            all_targets: true,
+            all_features: true,
+            message_format: Some("json".to_string()),
+            manifest_path: Some(PathBuf::from("/workspace/Cargo.toml")),
+            current_dir: None,
+        };
+        expect_that!(
+            cmd.to_string(),
+            eq(
+                "cargo clippy --all-targets --all-features --message-format=json --manifest-path /workspace/Cargo.toml"
+            )
+        );
+        expect_that!(cmd.base_dir(), eq(Path::new("/workspace")));
+    }
 
     #[googletest::test]
     fn parse_empty_stream_yields_no_diagnostics() -> Result<(), Box<dyn std::error::Error>> {

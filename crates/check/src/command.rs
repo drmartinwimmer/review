@@ -1,6 +1,7 @@
 use crate::tools::{
-    ApiError, ApiRunner, AuditRunner, ClippyRunner, FmtRunner, JjError, JjVcs, JsonRunner,
-    MarkdownRunner, PuristRunner, TomlRunner, filter_diagnostics_by_changed_files,
+    ApiError, ApiRunner, CargoAuditCommand, CargoClippyCommand, CargoFmtCommand, JjCommand,
+    JjError, JsonCheck, MarkdownCheck, PuristRunner, TomlCheck,
+    filter_diagnostics_by_changed_files,
 };
 use clap::Args;
 use purist::{DiagnosticReport, OutputFormat, render_report};
@@ -203,11 +204,11 @@ impl CheckCommand {
         let mut all_diags = Vec::new();
 
         if self.fmt {
-            all_diags.extend(FmtRunner::new(target_dir).run()?);
+            all_diags.extend(CargoFmtCommand::new(target_dir).run()?);
         }
 
         if self.clippy {
-            all_diags.extend(ClippyRunner::new(target_dir).run()?);
+            all_diags.extend(CargoClippyCommand::new(target_dir).run()?);
         }
 
         if self.purist {
@@ -215,19 +216,19 @@ impl CheckCommand {
         }
 
         if self.audit {
-            all_diags.extend(AuditRunner::new(target_dir).run()?);
+            all_diags.extend(CargoAuditCommand::new(target_dir).run()?);
         }
 
         if self.markdown {
-            all_diags.extend(MarkdownRunner::new(target_dir).run()?);
+            all_diags.extend(MarkdownCheck::new(target_dir).run()?);
         }
 
         if self.toml {
-            all_diags.extend(TomlRunner::new(target_dir).run()?);
+            all_diags.extend(TomlCheck::new(target_dir).run()?);
         }
 
         if self.json {
-            all_diags.extend(JsonRunner::new(target_dir).run()?);
+            all_diags.extend(JsonCheck::new(target_dir).run()?);
         }
 
         if self.api {
@@ -237,8 +238,7 @@ impl CheckCommand {
         let aggregated = DiagnosticReport::new(all_diags);
 
         if self.changed_only {
-            let vcs = JjVcs::new(target_dir);
-            let changed_files = vcs.query_changed_files()?;
+            let changed_files = JjCommand::diff_summary(target_dir).run()?;
             Ok(filter_diagnostics_by_changed_files(
                 aggregated,
                 &changed_files,

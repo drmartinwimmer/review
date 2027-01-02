@@ -1,54 +1,82 @@
+use clapback::{Command, CommandError, CommandExt as _};
 use purist::{Diagnostic, DiagnosticReport};
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::ExitStatus;
 
 /// Error type for Jujutsu VCS operations.
 #[derive(Debug, thiserror::Error)]
 pub enum JjError {
     #[error("Failed to execute 'jj --no-pager diff --summary': {0}")]
-    Execution(#[source] std::io::Error),
+    Execution(#[source] io::Error),
 
     #[error("Jujutsu command exited with status {status}: {message}")]
-    CommandFailed {
-        status: std::process::ExitStatus,
-        message: String,
+    CommandFailed { status: ExitStatus, message: String },
+}
+
+impl From<CommandError> for JjError {
+    fn from(err: CommandError) -> Self {
+        match err {
+            CommandError::ProgramNotFound(program) => Self::Execution(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Executable '{program}' not found in PATH"),
+            )),
+            CommandError::ExecutionFailed {
+                status,
+                stdout,
+                stderr,
+                ..
+            } => {
+                let message = if stderr.trim().is_empty() {
+                    stdout.trim().to_string()
+                } else {
+                    stderr.trim().to_string()
+                };
+                Self::CommandFailed { status, message }
+            }
+            CommandError::Io(io_err) => Self::Execution(io_err),
+            other => Self::Execution(io::Error::other(other)),
+        }
+    }
+}
+
+/// Subcommands supported by `jj`.
+#[derive(clapback::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JjSubcommand {
+    Diff {
+        #[arg(long)]
+        summary: bool,
     },
 }
 
-/// VCS interface for querying modified files in a Jujutsu repository.
-pub struct JjVcs {
-    repo_root: PathBuf,
+/// Declarative `jj --no-pager` CLI command built with `clapback`.
+#[derive(Command, Debug, Clone, PartialEq, Eq)]
+#[command(program = "jj", arg = "--no-pager", ensure_user_path)]
+pub(crate) struct JjCommand {
+    #[command(current_dir)]
+    current_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    subcommand: JjSubcommand,
 }
 
-impl JjVcs {
-    /// Creates a new `JjVcs` instance pointing to the given repository root directory.
-    pub fn new(repo_root: impl Into<PathBuf>) -> Self {
+impl JjCommand {
+    /// Creates a `jj --no-pager diff --summary` command rooted at `repo_root`.
+    pub(crate) fn diff_summary(repo_root: impl Into<PathBuf>) -> Self {
         Self {
-            repo_root: repo_root.into(),
+            current_dir: Some(repo_root.into()),
+            subcommand: JjSubcommand::Diff { summary: true },
         }
     }
 
-    /// Queries `jj --no-pager diff --summary` and returns the set of modified or added files.
-    pub fn query_changed_files(&self) -> Result<HashSet<PathBuf>, JjError> {
-        let mut cmd = Command::new("jj");
-        cmd.arg("--no-pager")
-            .arg("diff")
-            .arg("--summary")
-            .current_dir(&self.repo_root);
-
-        let output = cmd.output().map_err(JjError::Execution)?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(JjError::CommandFailed {
-                status: output.status,
-                message: stderr.trim().to_string(),
-            });
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_jj_diff_summary(&stdout, &self.repo_root))
+    /// Executes `jj --no-pager diff --summary` and returns the set of modified or added files.
+    pub(crate) fn run(self) -> Result<HashSet<PathBuf>, JjError> {
+        let output = self.output()?;
+        let base_dir = self
+            .current_dir
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."));
+        Ok(parse_jj_diff_summary(&output.stdout_lossy(), base_dir))
     }
 }
 
@@ -164,6 +192,14 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use purist::{Severity, Span};
+
+    #[googletest::test]
+    fn jj_command_builds_expected_display_and_cwd() {
+        let cmd = JjCommand::diff_summary("/workspace");
+        expect_that!(cmd.to_string(), eq("jj --no-pager diff --summary"));
+        expect_that!(cmd.current_dir_path(), some(eq(Path::new("/workspace"))));
+        expect_that!(cmd.ensure_user_path(), is_true());
+    }
 
     #[googletest::test]
     fn parse_jj_diff_summary_extracts_modified_and_added_files()
